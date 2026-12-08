@@ -30,6 +30,7 @@ use Scalar::Util qw(blessed);
 use HTTP::Date;
 
 use POSIX qw(strftime);
+use MIME::Base64 ();
 
 use Slim::Utils::Log;
 use Slim::Utils::Errno;
@@ -391,6 +392,11 @@ sub new {
 		'resumeEpoch' => $resumeEpoch,	# [dj-patch 2] resume after this segment epoch (ms) on first fetch
 		'startMode' => '',		# [dj-patch 9] how the start position was chosen (for the log)
 		'lastSegEpoch' => 0,		# [dj-patch 2] epoch (ms) of the last segment delivered to the player
+		'segLog' => [],			# [dj-patch 11] [stream position (s), broadcast time (s)] per delivered segment
+		'deliveredSecs' => 0,		# [dj-patch 11] audio seconds delivered to the player in this stream
+		'id3Changes' => [],		# [dj-patch 13] [track id or '' (no track), broadcast time] where the in-band track info changes
+		'id3Key' => undef,		# [dj-patch 13] track id of the last delivered segment ('' = none, undef = no in-band info yet)
+		'pendingMeta' => undef,		# [dj-patch 13] display change waiting for its segment to arrive
 		'realign' => 0,			# [dj-patch 2] re-find our place by epoch in the next playlist read
 		'trackWS' => 0,			# The web socket where we get the track information
 		'trackWSRetries' => 0,		# [dj-patch 5] failed track web socket connects in a row
@@ -651,7 +657,7 @@ sub inboundTrackMetaData {
 			if ($track ne $v->{'trackData'}) {
 				$v->{'trackData'} = $track;
 
-				$self->_atAudioTime(
+				$self->_atAudioTime( $json->{'now_playing'}->{'id'} // '',
 					sub {
 						my $p = $song->pluginData('props') || {};
 						@{$p}{qw(title artist artwork)} = ( $title, $artist, $artwork );
@@ -670,7 +676,7 @@ sub inboundTrackMetaData {
 				$v->{'trackData'} = $track;
 
 				# [dj-patch 10] back to the programme info when the audio gets there
-				$self->_atAudioTime(
+				$self->_atAudioTime( '',
 					sub {
 						my $p = $song->pluginData('props') || {};
 						$p->{title}   = $p->{'realTitle'};
@@ -695,35 +701,191 @@ sub inboundTrackMetaData {
 # 'output-only' delay only counts the player's small decoded output buffer, so titles changed
 # about 45-50 s too early. Here: delay = now - broadcast time of the audio being played, where
 # that time = epoch of the first segment of our playlist + elapsed position in the track.
-sub _audioDelay {
-	my $self   = shift;
-	my $v      = $self->vars;
-	my $client = ${*$self}{'client'};
-	my $song   = ${*$self}{'song'};
-
-	my $playing = $client->can('playingSong') ? $client->playingSong() : undef;
-	if ( $v->{'m3u8Arr'} && $playing && $playing == $song ) {
-		my $first = 0;
-		for my $line ( @{ $v->{'m3u8Arr'} } ) { $first = _segEpoch($line) and last }
-		my $controller = $client->can('controller') ? $client->controller() : undef;
-		my $elapsed = $controller && $controller->can('playingSongElapsed') ? $controller->playingSongElapsed() : undef;
-		if ( $first && defined $elapsed ) {
-			my $delay = time() - ( $first / 1000 + $elapsed );
-			return $delay < 0 ? 0 : $delay if $delay < 600;
-		}
+# [dj-patch 13] Global puts its track info in every audio segment (ID3 COMM frame with a JSON text,
+# track_info = base64 MessagePack: a list of {status, @ (playout start, epoch s), type, id}; status H
+# is the item on air). Returns { id => ..., at => ... } for the item on air, {} when nothing is on air,
+# undef when the segment carries no track info.
+sub _id3TrackInfo {
+	my $id3 = shift;
+	return undef unless defined $id3 && $id3 =~ /track_info='([A-Za-z0-9+\/=]+)'/;
+	my $items = eval { _msgpack( MIME::Base64::decode_base64($1) ) };
+	return undef unless ref $items eq 'ARRAY';
+	for my $item (@$items) {
+		next unless ref $item eq 'HASH' && ( $item->{'status'} // '' ) eq 'H' && defined $item->{'id'};
+		return { id => "$item->{'id'}", at => $item->{'@'} };
 	}
-
-	# fallback: everything the player has buffered (stream + output), not just the output buffer
-	return Slim::Music::Info::getStreamDelay($client);
+	return {};
 }
 
 
+# [dj-patch 13] minimal MessagePack decoder (maps, arrays, strings, integers, nil, booleans)
+sub _msgpack {
+	my $data = shift;
+	my $pos  = 0;
+	my $read = sub { my $n = shift; die "short\n" if $pos + $n > length $data; my $r = substr( $data, $pos, $n ); $pos += $n; return $r };
+	my $dec;
+	$dec = sub {
+		my $b = ord( $read->(1) );
+		return $b                                   if $b <= 0x7f;
+		return { map { ( $dec->(), $dec->() ) } 1 .. ( $b & 0x0f ) } if ( $b & 0xf0 ) == 0x80;
+		return [ map { $dec->() } 1 .. ( $b & 0x0f ) ]               if ( $b & 0xf0 ) == 0x90;
+		return $read->( $b & 0x1f )                 if ( $b & 0xe0 ) == 0xa0;
+		return $b - 256                             if $b >= 0xe0;
+		return undef                                if $b == 0xc0;
+		return 0                                    if $b == 0xc2;
+		return 1                                    if $b == 0xc3;
+		return unpack( 'C', $read->(1) )            if $b == 0xcc;
+		return unpack( 'n', $read->(2) )            if $b == 0xcd;
+		return unpack( 'N', $read->(4) )            if $b == 0xce;
+		return unpack( 'c', $read->(1) )            if $b == 0xd0;
+		return unpack( 's>', $read->(2) )           if $b == 0xd1;
+		return unpack( 'l>', $read->(4) )           if $b == 0xd2;
+		return unpack( 'q>', $read->(8) )           if $b == 0xcf || $b == 0xd3;
+		return $read->( unpack( 'C', $read->(1) ) ) if $b == 0xd9;
+		return $read->( unpack( 'n', $read->(2) ) ) if $b == 0xda;
+		return [ map { $dec->() } 1 .. unpack( 'n', $read->(2) ) ] if $b == 0xdc;
+		return { map { ( $dec->(), $dec->() ) } 1 .. unpack( 'n', $read->(2) ) } if $b == 0xde;
+		die sprintf( "unsupported type 0x%02x\n", $b );
+	};
+	return $dec->();
+}
+
+
+# [dj-patch 11] seconds of this stream the player has played (without the start offset LMS adds)
+sub _streamPosition {
+	my ( $client, $playing ) = @_;
+	return $client->songElapsedSeconds() if $client->can('songElapsedSeconds');
+	my $controller = $client->can('controller') ? $client->controller() : undef;
+	return undef unless $controller && $controller->can('playingSongElapsed');
+	my $offset = ( $playing->can('startOffset') ? $playing->startOffset() : $playing->{startOffset} ) || 0;
+	return $controller->playingSongElapsed() - $offset;
+}
+
+
+# [dj-patch 13] broadcast time of the audio the player is playing now, from the delivered segments
+sub _playingBroadcastTime {
+	my $self    = shift;
+	my $v       = $self->vars;
+	my $client  = ${*$self}{'client'};
+	my $playing = $client->can('playingSong') ? $client->playingSong() : undef;
+	return undef unless $playing && $playing == ${*$self}{'song'} && @{ $v->{'segLog'} || [] };
+	my $pos = _streamPosition( $client, $playing );
+	return undef unless defined $pos;
+	my $hit;
+	for my $e ( @{ $v->{'segLog'} } ) {
+		last if $e->[0] > $pos;
+		$hit = $e;
+	}
+	return $hit ? $hit->[1] + ( $pos - $hit->[0] ) : undef;
+}
+
+
+# [dj-patch 13] Show new meta data when the audio it belongs to plays. Global sends the meta data
+# about half a minute after the change went on air (when the segment is published), so the delay
+# depends on the station and cannot be derived from the buffer length. In order of preference:
+#  1. the in-band track change for this id in the delivered segments (exact, per station)
+#  2. the start of the newest delivered segment (the change is in or near it)
+#  3. everything the player has buffered
+# $key is the track id from the meta data, '' for "no track" (programme info).
 sub _atAudioTime {
-	my ( $self, $cb ) = @_;
+	my ( $self, $key, $cb ) = @_;
+	my $v = $self->vars;
+	$v->{'pendingMeta'} = undef;    # newer meta data replaces a change that is still waiting
+
+	my $change = $self->_findChange($key);
+	if ( !defined $change && defined $v->{'id3Key'} ) {
+		# the stream carries in-band info but this change is not in a delivered segment yet: wait for it
+		my $pending = [ $key, $cb ];
+		$v->{'pendingMeta'} = $pending;
+		Slim::Utils::Timers::setTimer( ${*$self}{'client'}, time() + 20, sub {
+			return unless $v->{'pendingMeta'} && $v->{'pendingMeta'} == $pending;
+			$v->{'pendingMeta'} = undef;
+			$self->_scheduleAt( undef, $cb, 'no in-band change found' );
+		} );
+		return;
+	}
+	$self->_scheduleAt( $change, $cb, defined $change ? 'in-band' : 'no in-band info' );
+	return;
+}
+
+
+# [dj-patch 13] record where the in-band track info changes (called for every delivered segment)
+sub _noteInBand {
+	my ( $self, $segLine, $id3 ) = @_;
+	my $v  = $self->vars;
+	my $ti = _id3TrackInfo($id3) or return;
+	my $key = $ti->{'id'} // '';
+	return if defined $v->{'id3Key'} && $key eq $v->{'id3Key'};
+
+	my $segTime = ( _segEpoch($segLine) || 0 ) / 1000;
+	# The playout start time (@) matched what was heard better than the segment start (the item is
+	# often only marked on air one or two segments later). But @ is sometimes a minute or more
+	# before the segment that first marks it on air; then the segment start is safer.
+	my $at = ( $ti->{'at'} && $segTime && $ti->{'at'} <= $segTime + 10 && $ti->{'at'} >= $segTime - 30 ) ? $ti->{'at'} : $segTime;
+	$v->{'id3Key'} = $key;
+	return unless $at;
+	push @{ $v->{'id3Changes'} }, [ $key, $at ];
+	shift @{ $v->{'id3Changes'} } while @{ $v->{'id3Changes'} } > 50;
+	main::DEBUGLOG && $log->is_debug && $log->debug("In-band track change to '$key' at broadcast time $at");
+	$self->_resolvePendingMeta($key);
+	return;
+}
+
+
+sub _findChange {
+	my ( $self, $key ) = @_;
+	for my $c ( reverse @{ $self->vars->{'id3Changes'} || [] } ) {
+		return $c->[1] if $c->[0] eq $key;
+	}
+	return undef;
+}
+
+
+sub _resolvePendingMeta {
+	my ( $self, $key ) = @_;
+	my $v = $self->vars;
+	my $pending = $v->{'pendingMeta'};
+	return unless $pending && $pending->[0] eq $key;
+	$v->{'pendingMeta'} = undef;
+	$self->_scheduleAt( $self->_findChange($key), $pending->[1], 'in-band, after waiting' );
+}
+
+
+sub _scheduleAt {
+	my ( $self, $changeTime, $cb, $source ) = @_;
+	my $v      = $self->vars;
 	my $client = ${*$self}{'client'};
-	my $delay  = $self->_audioDelay();
-	main::DEBUGLOG && $log->is_debug && $log->debug("Track meta data shown in $delay s");
-	Slim::Utils::Timers::setTimer( $client, time() + $delay, $cb );
+	my $now    = $self->_playingBroadcastTime();
+	my $delay;
+
+	if ( defined $changeTime && defined $now ) {
+		$delay = $changeTime - $now;
+	} elsif ( defined $now && @{ $v->{'segLog'} } ) {
+		$delay  = $v->{'segLog'}[-1][1] - $now;
+		$source = "$source, newest segment";
+	}
+	if ( !defined $delay || $delay > 600 ) {
+		$delay  = Slim::Music::Info::getStreamDelay($client);
+		$source = "$source, player buffer";
+	}
+	$delay = 0 if $delay < 0;
+
+	# A change that is due before, or within 5 s after, one that has not been shown yet replaces it
+	# (programme info for a few seconds between two tracks, or messages that crossed).
+	my $when = time() + $delay;
+	my $prev = $v->{'lastShow'};
+	if ( $prev && !$prev->{'done'} && $when <= $prev->{'when'} + 5 ) {
+		$prev->{'cancelled'} = 1;
+		$source .= ', replaces the previous change';
+	}
+	my $entry = { when => $when };
+	$v->{'lastShow'} = $entry;
+
+	main::DEBUGLOG && $log->is_debug && $log->debug( sprintf( "Meta data shown in %.1f s (%s)", $delay, $source ) );
+	Slim::Utils::Timers::setTimer( $client, $when, sub {
+		$entry->{'done'} = 1;
+		$cb->() unless $entry->{'cancelled'};
+	} );
 	return;
 }
 
@@ -961,6 +1123,8 @@ sub sysread {
 					return undef;
 				}
 				my $url = _replaceUrl($v->{'m3u8'},$segLine);
+				# [dj-patch 11] real length of this segment from its #EXTINF line
+				my $segSecs = ( ( $m3u8arr[ $v->{'arrayPlace'} - 1 ] // '' ) =~ /^#EXTINF:\s*([\d.]+)/ && $1 > 0 ) ? $1 : CHUNK_SECONDS;
 				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
 
@@ -984,7 +1148,14 @@ sub sysread {
 						if ( my $ep = _segEpoch($segLine) ) {
 							$v->{'lastSegEpoch'} = $ep;
 							$song->pluginData( lastSegEpoch => $ep );
+							# [dj-patch 11] where in the stream this segment starts and when it was broadcast
+							push @{ $v->{'segLog'} }, [ $v->{'deliveredSecs'}, $ep / 1000 ];
+							shift @{ $v->{'segLog'} } while @{ $v->{'segLog'} } > 200;
 						}
+						$v->{'deliveredSecs'} += $segSecs;    # [dj-patch 11]
+
+						# [dj-patch 13] in-band track info: note where the track changes
+						$self->_noteInBand( $segLine, substr( ${ $http->contentRef }, 0, $bytesused ) );
 
 						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
 							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
