@@ -50,6 +50,9 @@ use constant RETRY_LIMIT => 6;            # [dj-patch] was 3, now with back-off 
 use constant RETRY_MAX_DELAY => 8;        # [dj-patch] max seconds between segment / playlist retries
 use constant WS_RETRY_MAX_DELAY => 15;    # [dj-patch] max seconds between programme web socket retries
 use constant RESUME_WINDOW => 600;        # [dj-patch 2] resume after the last delivered segment if it is at most this old (s)
+use constant PAUSE_MAX => 12600;           # [dj-patch 15] resume a pause only if the position is at most this old (s); Global keeps ~4 h
+use constant NEXT_LIVE_MARGIN => 90;       # [dj-patch 15] at a programme change, go live when more than buffer + this behind (s)
+use constant END_OVERHANG => 20;           # [dj-patch 16] deliver this many seconds past the programme end (s)
 use constant NEXT_WINDOW => 300;          # [dj-patch 3] our own end-of-track mark is only valid this long (s)
 use constant TRACK_WS_MAX_DELAY => 60;    # [dj-patch 5] max seconds between track meta data web socket retries
 
@@ -192,16 +195,23 @@ sub close {
 
 	main::DEBUGLOG && $log->is_debug && $log->debug('close called');
 
+	# [dj-patch 15] remember the broadcast time the player is at, for a resume after a pause
+	if ( $v && !$v->{'closed'} ) {
+		my $at = eval { $self->_playingBroadcastTime() };
+		# always overwrite, so an older position from an earlier close is never used
+		${*$self}{'song'}->pluginData( pausePos => $at ? { epoch => $at, at => time() } : undef ) if ${*$self}{'song'};
+	}
+
 	# [dj-patch] stop any pending programme web socket retry and close it if still open
 	$v->{'closed'} = 1;
 	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
-	if ($v->{'ws'} && $v->{'ws'}->isOpen()) {
+	if ($v->{'ws'}) {
 		$v->{'ws'}->endListenAsync();
-		$v->{'ws'}->close();
+		$v->{'ws'}->close();    # [dj-patch 17] also stops a connect that is still in progress
 	}
 
-	if ($v->{'trackWS'} && $v->{'trackWS'}->isOpen()) {
-		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}');
+	if ($v->{'trackWS'}) {
+		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}') if $v->{'trackWS'}->isOpen();
 		$v->{'trackWS'}->close();
 	}
 
@@ -259,6 +269,36 @@ sub getSeekData {
 }
 
 
+# [dj-patch 17] the programme being played: start and end (epoch s), and the track length for LMS
+sub _setProgramme {
+	my ( $self, $start, $end, $seconds ) = @_;
+	my $v = $self->vars;
+	$seconds //= ( $start && $end ) ? $end - $start : 0;
+	$v->{'progStart'} = $start || 0;
+	$v->{'progEnd'}   = $end   || 0;
+	$v->{'duration'}  = $seconds + CHUNK_SECONDS;
+	main::DEBUGLOG && $log->is_debug && $log->debug("Programme from $v->{'progStart'} to $v->{'progEnd'}, duration $seconds");
+	return;
+}
+
+
+# [dj-patch 16] seconds into the programme at the current position, from the segment time; the line
+# number only as a fallback
+sub _secondsIn {
+	my ( $self, $arr ) = @_;
+	my $v  = $self->vars;
+	my $ep = _segEpoch( $arr->[ $v->{'arrayPlace'} ] // '' );
+	if ( !$ep ) {    # past the end: the last segment, plus its length
+		for ( my $i = $#$arr ; $i >= 6 ; $i-- ) { if ( my $e = _segEpoch( $arr->[$i] ) ) { $ep = $e + CHUNK_SECONDS * 1000; last } }
+	}
+	if ( $ep && $v->{'progStart'} ) {
+		my $s = $ep / 1000 - $v->{'progStart'};
+		return $s if $s >= 0;
+	}
+	return ( ( $v->{'arrayPlace'} - 6 ) / 2 ) * CHUNK_SECONDS;
+}
+
+
 sub setTimings {
 	my $self = shift;
 	my $secondsIn = shift;
@@ -271,11 +311,14 @@ sub setTimings {
 
 	#fix progress bar
 
-	$client->playingSong()->can('startOffset')
-	  ? $client->playingSong()->startOffset($secondsIn)
-	  : ( $client->playingSong()->{startOffset} = $secondsIn );
-	$client->master()->remoteStreamStartTime( time() - $secondsIn );
-	$client->playingSong()->duration( $v->{'duration'} );
+	# [dj-patch 16] this stream's song, which is not yet the playing song when the next programme is
+	# streamed while the previous one still plays
+	$song->can('startOffset')
+	  ? $song->startOffset($secondsIn)
+	  : ( $song->{startOffset} = $secondsIn );
+	my $playing = $client->can('playingSong') ? $client->playingSong() : undef;
+	$client->master()->remoteStreamStartTime( time() - $secondsIn ) if $playing && $playing == $song;
+	$song->duration( $v->{'duration'} );
 	$song->track->secs( $v->{'duration'});
 	Slim::Music::Info::setDelayedCallback( $client, sub { Slim::Control::Request::notifyFromArray( $client, ['newmetadata'] ); }, 'output-only' );
 
@@ -322,7 +365,25 @@ sub new {
 	# drop) or powers on is LMS trying to continue where it was. For live radio we go live instead.
 	# A seek by the user (rewind, scrub) does not come through these code paths and is kept.
 	my $origin = _startOrigin();    # [dj-patch 7]
-	if ($startTime && _calledFromReconnectOrPowerOn()) {
+	my $pauseEpoch = 0;             # [dj-patch 15]
+	if ( $startTime && $origin eq 'resume-after-pause' ) {
+		# [dj-patch 15] Resume where the player was paused, as long as that is in the programme that is
+		# still on and Global still has the audio. The position is the broadcast time the player was
+		# playing when LMS closed the stream (recorded in close()), not LMS's elapsed time, which is only
+		# an estimate. The next programme change then goes back to live.
+		my $pp = $song->pluginData('pausePos');
+		my $finish = str2time( $props->{'finish'} || '' ) || 0;
+		if ( ref $pp eq 'HASH' && $pp->{'epoch'} && $finish > time() && ( time() - $pp->{'epoch'} ) < PAUSE_MAX ) {
+			$pauseEpoch = int( $pp->{'epoch'} * 1000 );
+			my @t = localtime( int $pp->{'epoch'} );
+			$log->warn( sprintf( "Resume after pause at broadcast time %02d:%02d:%02d", @t[ 2, 1, 0 ] ) );
+		} else {
+			$log->warn("Resume after pause: programme has ended or position unknown, starting live");
+		}
+		$song->pluginData( pausePos => undef );
+		$startTime = 0;
+		$isSeeking = 0;
+	} elsif ($startTime && _calledFromReconnectOrPowerOn()) {
 		# [dj-patch 7] also after a pause: LMS closes the stream once the player buffer is full and
 		# then seeks back to the pause position on resume, which played the radio minutes behind live
 		$log->warn("Start requested by $origin, ignoring resume position $startTime s and starting live");
@@ -379,9 +440,7 @@ sub new {
 		'havem3u8' => 0,		# Indicator to show that we have the M3U8 URL
 		'onlyMaster' => 0,		# Indicator to show that we have the M3U8 URL
 		'lastm3u8' => 0,		# The time we last retrieved the contents of the M3U8
-		'lastArraySize' => 0,
 		'oldFinishTime' => $props->{oldFinishTime},    #The time the last programme finishied
-		'lastArr' => 0,			# The position of the last audio chunk in the current M3U8 array
 		'isContinue' => $props->{isContinue},   #Indicator that we are continueing to the next live programme (track)
 		'setTimings' => 0,		#Indicator that we have set the current programme timings
 		'headers'	=> 0,		#M3U8 headers for http checking
@@ -392,17 +451,23 @@ sub new {
 		'resumeEpoch' => $resumeEpoch,	# [dj-patch 2] resume after this segment epoch (ms) on first fetch
 		'startMode' => '',		# [dj-patch 9] how the start position was chosen (for the log)
 		'lastSegEpoch' => 0,		# [dj-patch 2] epoch (ms) of the last segment delivered to the player
+		'reqSegEpoch' => 0,		# [dj-patch 14] epoch (ms) of the last segment requested (in flight or delivered)
+		'prevReqSegEpoch' => 0,		# [dj-patch 14] value before that request, restored when it fails
+		'playlistEnded' => 0,		# [dj-patch 17] the last playlist read ended with #EXT-X-ENDLIST
+		'lastLastItem' => '',		# [dj-patch 14] last line of the previous playlist read
 		'segLog' => [],			# [dj-patch 11] [stream position (s), broadcast time (s)] per delivered segment
 		'deliveredSecs' => 0,		# [dj-patch 11] audio seconds delivered to the player in this stream
 		'id3Changes' => [],		# [dj-patch 13] [track id or '' (no track), broadcast time] where the in-band track info changes
 		'id3Key' => undef,		# [dj-patch 13] track id of the last delivered segment ('' = none, undef = no in-band info yet)
 		'pendingMeta' => undef,		# [dj-patch 13] display change waiting for its segment to arrive
-		'realign' => 0,			# [dj-patch 2] re-find our place by epoch in the next playlist read
+		'progStart' => 0,		# [dj-patch 16] programme start (epoch s) of the playlist being played
+		'progEnd' => 0,			# [dj-patch 16] programme end (epoch s)
 		'trackWS' => 0,			# The web socket where we get the track information
 		'trackWSRetries' => 0,		# [dj-patch 5] failed track web socket connects in a row
 		'trackData' => '',		# Where we hold the track data
 		'lastTrackData' => time(),	# Time we got the last track
 		'isSeeking' => $isSeeking,	# Are we starting as a result of a seek
+		'pauseEpoch' => $pauseEpoch,	# [dj-patch 15] resume at this broadcast time (ms) after a pause
 		'origin' => $origin,		# [dj-patch 7] which LMS code path started this stream (for the log)
 		'seekOffset'=> $startTime,	# The seek offset
 		'bufferLength' => $bufferLength,	# The preferences for how much buffer time from live edge we use
@@ -426,43 +491,47 @@ sub _startMetaWS {
 
 	return if $v->{'havem3u8'} || $v->{'closed'};
 
-	my $heraldid  = $v->{'stationId'};
-	my $connected = 0;
+	my $heraldid = $v->{'stationId'};
 
-	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new( 'wss://metadata.musicradio.com/v2/now-playing',
+	# [dj-patch 17] asynchronous connect: subscribe once the connection is up
+	# (a callback can come before connectAsync returns; then the object it returns is not kept)
+	my $settled = 0;
+	my $pending = Plugins::GlobalPlayerUK::simpleAsyncWS->connectAsync( 'wss://metadata.musicradio.com/v2/now-playing',
 		sub {
+			my $ws = shift;
+			$settled = 1;
 			main::DEBUGLOG && $log->is_debug && $log->debug("Connect Succeeeded");
-			$connected = 1;
+			if ( $v->{'closed'} || $v->{'havem3u8'} ) {
+				$ws->close();
+				return;
+			}
+			$v->{'ws'} = $ws;
+			$v->{'wsRetries'} = 0;
+			$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
+
+			$ws->listenAsync(
+				sub {
+					my $readin = shift;
+					main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
+					if (! $self->inboundMetaData($readin))  {
+						#unsubscribe and resubscribe to trigger again
+						$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
+						$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
+					}
+				},
+				sub {
+					$log->warn("Failed to read WebSocket for programme meta data");
+					$self->_retryMetaWS() if !$v->{'havem3u8'};
+				},
+			);
 		},
 		sub {
-			$log->error("Failed to Connect to web socket");
-			return;
+			$settled = 1;
+			$log->error("Failed to Connect to web socket: " . ( $_[0] // '' ));
+			$self->_retryMetaWS();
 		},
 	);
-	$v->{'ws'} = $ws;
-
-	if ($connected) {
-		$v->{'wsRetries'} = 0;
-		$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
-
-		$ws->listenAsync(
-			sub {
-				my $readin = shift;
-				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
-				if (! $self->inboundMetaData($readin))  {
-					#unsubscribe and resubscribe to trigger again
-					$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
-					$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
-				}
-			},
-			sub {
-				$log->warn("Failed to read WebSocket for programme meta data");
-				$self->_retryMetaWS() if !$v->{'havem3u8'};
-			},
-		);
-	} else {
-		$self->_retryMetaWS();
-	}
+	$v->{'ws'} = $pending unless $settled;
 
 	return;
 }
@@ -476,7 +545,7 @@ sub _retryMetaWS {
 
 	if ($v->{'ws'}) {
 		$v->{'ws'}->endListenAsync();
-		$v->{'ws'}->close() if $v->{'ws'}->isOpen();
+		$v->{'ws'}->close();    # [dj-patch 17] also stops a connect that is still in progress
 	}
 	$v->{'ws'} = 0;
 
@@ -501,7 +570,7 @@ sub _retryDelay {
 # [dj-patch 6] true when we are (synchronously) inside LMS's player reconnect or power-on resume handling
 sub _calledFromReconnectOrPowerOn {
 	my $o = _startOrigin();
-	return ( $o eq 'reconnect' || $o eq 'power-on' || $o eq 'resume-after-pause' || $o eq 'rebuffer-failed' ) ? 1 : 0;
+	return ( $o eq 'reconnect' || $o eq 'power-on' || $o eq 'rebuffer-failed' ) ? 1 : 0;    # [dj-patch 15] not after a pause
 }
 
 
@@ -553,60 +622,64 @@ sub _placeAfterEpoch {
 sub trackMetaData {
 	my $self = shift;
 	my $v   = $self->vars;
-	my $connected = 0;
 
 	return if $v->{'closed'};    # [dj-patch 5] stream already closed by LMS
 
 	#Do we have a websocket ?
 	if (!$v->{'trackWS'}) {
-		$v->{'trackWS'} = Plugins::GlobalPlayerUK::simpleAsyncWS->new('ws://metadata.musicradio.com/v2/now-playing',		
+		# [dj-patch 17] asynchronous connect: subscribe once the connection is up
+		# (a callback can come before connectAsync returns; then the object it returns is not kept)
+		my $settled = 0;
+		my $pending = Plugins::GlobalPlayerUK::simpleAsyncWS->connectAsync('ws://metadata.musicradio.com/v2/now-playing',
 			sub {
-					main::DEBUGLOG && $log->is_debug && $log->debug("Connected to track WS");
-					$connected = 1;
-					
+				my $ws = shift;
+				$settled = 1;
+				main::DEBUGLOG && $log->is_debug && $log->debug("Connected to track WS");
+				if ( $v->{'closed'} ) {
+					$ws->close();
+					return;
+				}
+				$v->{'trackWS'} = $ws;
+				$v->{'trackWSRetries'} = 0;    # [dj-patch 5]
+				$ws->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');
+				$ws->listenAsync(
+					sub {
+						my $buf = shift;
+						main::DEBUGLOG && $log->is_debug && $log->debug("Message received from web socket");
+						$self->inboundTrackMetaData($buf);
+					},
+					sub {
+						$log->warn("Failed to read WebSocket");
+						$ws->endListenAsync();
+						$ws->close();
+						$v->{'trackWS'} = 0;
+						return if $v->{'closed'};
+						# start listening to track meta data in 30 seconds
+						Slim::Utils::Timers::killTimers($self, \&trackMetaData);
+						Slim::Utils::Timers::setTimer($self, time() + 30, \&trackMetaData);
+					}
+				);
+				Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # [dj-patch 5] no duplicate heartbeat timers after a reconnect
+				$self->sendHeartBeat();
 			},
 			sub {
-				$log->error("Failed to Connect to track web socket");
+				$settled = 1;
+				$log->error("Failed to Connect to track web socket: " . ( $_[0] // '' ));
+
+				# [dj-patch 5] drop the failed socket (it blocked any later attempt) and retry with back-off,
+				# instead of showing only the programme info until the next programme
+				$v->{'trackWS'} = 0;
+				return if $v->{'closed'};
+				$v->{'trackWSRetries'}++;
+				my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
+				$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
+				Slim::Utils::Timers::killTimers($self, \&trackMetaData);
+				Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
 			}
 		);
-
-		if ($connected) {
-			$v->{'trackWSRetries'} = 0;    # [dj-patch 5]
-			$v->{'trackWS'}->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');			
-			$v->{'trackWS'}->listenAsync(
-				sub {
-					my $buf = shift;
-					main::DEBUGLOG && $log->is_debug && $log->debug("Message received from web socket");					
-					$self->inboundTrackMetaData($buf);					
-				},
-				sub {
-						$log->warn("Failed to read WebSocket");
-						$v->{'trackWS'}->endListenAsync();
-						$v->{'trackWS'}->close();
-						$connected = 0;
-						$v->{'trackWS'} = 0;
-						# start listening to track meta data in 30 seconds
-						Slim::Utils::Timers::setTimer($self, time() + 30, \&trackMetaData);
-				}
-			);
-			Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # [dj-patch 5] no duplicate heartbeat timers after a reconnect
-			$self->sendHeartBeat() if $connected;
-		} else {
-			$log->error("Could not listen for track meta data ");
-
-			# [dj-patch 5] drop the failed socket (it blocked any later attempt) and retry with back-off,
-			# instead of showing only the programme info until the next programme
-			$v->{'trackWS'}->close() if $v->{'trackWS'}->isOpen();
-			$v->{'trackWS'} = 0;
-			$v->{'trackWSRetries'}++;
-			my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
-			$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
-			Slim::Utils::Timers::killTimers($self, \&trackMetaData);
-			Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
-		}
-		
+		$v->{'trackWS'} = $pending unless $settled;
 	}
-	
+
 	return;
 }
 
@@ -619,7 +692,11 @@ sub inboundTrackMetaData {
 	my $client = ${*$self}{'client'};
 
 	if ( length($metaData) > 5 ) {
-		my $json = decode_json($metaData);
+		my $json = eval { decode_json($metaData) };    # [dj-patch 17] ignore unreadable messages
+		if ( ref $json ne 'HASH' ) {
+			$log->warn('Unreadable message from Global ignored: ' . substr( $metaData, 0, 200 ));
+			return;
+		}
 		my $props = $song->pluginData('props');
 		
 		if ($v->{'tempm3u8'} == 1 && $json->{current_show}->{start} ne $props->{'start'}) {
@@ -627,11 +704,7 @@ sub inboundTrackMetaData {
 			$props = generateProps($json);
 			$song->pluginData( props   => $props );
 
-			my $seconds = str2time($props->{'finish'}) - str2time($props->{'start'});
-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
-
-			$v->{'lastArr'} = $lastArray;
-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
+			$self->_setProgramme( str2time($props->{'start'}), str2time($props->{'finish'}) );    # [dj-patch 17]
 			
 			$v->{'m3u8'} = $props->{'m3u8'};
 			$v->{'havem3u8'} = 1;
@@ -639,7 +712,7 @@ sub inboundTrackMetaData {
 			$v->{'setTimings'} = 0;
 
 			$v->{'onlyMaster'} = 1;
-			$v->{'realign'} = 1;    # [dj-patch 2] re-find position by time once the real playlist is read
+			# [dj-patch 16] the position in the real playlist is found by segment time on its first read
 		}
 
 		if ( $json->{'now_playing'}->{'type'} eq 'track') {
@@ -799,6 +872,7 @@ sub _atAudioTime {
 		$v->{'pendingMeta'} = $pending;
 		Slim::Utils::Timers::setTimer( ${*$self}{'client'}, time() + 20, sub {
 			return unless $v->{'pendingMeta'} && $v->{'pendingMeta'} == $pending;
+			return unless $self->_songActive();    # [dj-patch 17]
 			$v->{'pendingMeta'} = undef;
 			$self->_scheduleAt( undef, $cb, 'no in-band change found' );
 		} );
@@ -829,6 +903,20 @@ sub _noteInBand {
 	main::DEBUGLOG && $log->is_debug && $log->debug("In-band track change to '$key' at broadcast time $at");
 	$self->_resolvePendingMeta($key);
 	return;
+}
+
+
+# [dj-patch 17] true while this stream's song is still playing or being streamed for this player
+sub _songActive {
+	my $self   = shift;
+	my $client = ${*$self}{'client'} or return 0;
+	my $song   = ${*$self}{'song'}   or return 0;
+	for my $m (qw(playingSong streamingSong)) {
+		next unless $client->can($m);
+		my $s = $client->$m();
+		return 1 if $s && $s == $song;
+	}
+	return 0;
 }
 
 
@@ -884,7 +972,8 @@ sub _scheduleAt {
 	main::DEBUGLOG && $log->is_debug && $log->debug( sprintf( "Meta data shown in %.1f s (%s)", $delay, $source ) );
 	Slim::Utils::Timers::setTimer( $client, $when, sub {
 		$entry->{'done'} = 1;
-		$cb->() unless $entry->{'cancelled'};
+		# [dj-patch 17] not after the listener moved to another station or track
+		$cb->() unless $entry->{'cancelled'} || !$self->_songActive();
 	} );
 	return;
 }
@@ -909,7 +998,11 @@ sub inboundMetaData {
 	my $client = ${*$self}{'client'};
 
 	if ( length($metaData) > 5 ) {
-		my $json = decode_json($metaData);
+		my $json = eval { decode_json($metaData) };    # [dj-patch 17] ignore unreadable messages
+		if ( ref $json ne 'HASH' ) {
+			$log->warn('Unreadable message from Global ignored: ' . substr( $metaData, 0, 200 ));
+			return;
+		}
 		my $props = generateProps($json);
 		main::DEBUGLOG && $log->is_debug && $log->debug("we have m3u8 : ". $props->{m3u8});
 
@@ -917,12 +1010,7 @@ sub inboundMetaData {
 			|| ($v->{'isContinue'} && length $props->{m3u8} && ( $props->{'finish'} ne $v->{'oldFinishTime'}))) {
 
 
-			my $seconds = str2time($props->{'finish'}) - str2time($props->{'start'});
-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
-
-			$v->{'lastArr'} = $lastArray;
-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
-			main::DEBUGLOG && $log->is_debug && $log->debug("Last array : $lastArray duration $seconds");
+			$self->_setProgramme( str2time($props->{'start'}), str2time($props->{'finish'}) );    # [dj-patch 17]
 
 			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
 			$v->{'ws'}->close();
@@ -943,12 +1031,9 @@ sub inboundMetaData {
 			my $tempm3u8 = _createTemporarym3u8($props->{m3u8}, $v->{'oldFinishTime'} );
 
 
-			my $seconds = 7400;
-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
-
-			$v->{'lastArr'} = $lastArray;
-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
-			main::DEBUGLOG && $log->is_debug && $log->debug("Last array : $lastArray duration $seconds");
+			# [dj-patch 17] the temporary playlist starts where the previous programme finished; its end is a guess
+			my $tStart = str2time( $v->{'oldFinishTime'} ) || 0;
+			$self->_setProgramme( $tStart, $tStart ? $tStart + 7400 : 0, 7400 );
 
 			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
 			$v->{'ws'}->close();
@@ -966,7 +1051,7 @@ sub inboundMetaData {
 
 		}
 	} else {
-		$log->warn("No Meta Data JSON : Could be server ping");
+		main::DEBUGLOG && $log->is_debug && $log->debug("No Meta Data JSON : Could be server ping");    # [dj-patch 17] normal, not a warning
 	}
 	return;
 }
@@ -1037,7 +1122,20 @@ sub sysread {
 					}
 
 					my $placedByEpoch = 0;    # [dj-patch 9]
-					if ( $v->{'resumeEpoch'} && !$v->{'isSeeking'} ) {
+					if ( $v->{'pauseEpoch'} ) {
+						# [dj-patch 15] resume after a pause: the segment that holds the paused position (at most
+						# one segment is heard again), if Global still has it; otherwise live
+						my ( $firstEp, $lastEp ) = ( 0, 0 );
+						for my $l (@m3u8arr) { my $e = _segEpoch($l) or next; $firstEp ||= $e; $lastEp = $e }
+						if ( $firstEp && $v->{'pauseEpoch'} >= $firstEp && $v->{'pauseEpoch'} <= $lastEp + CHUNK_SECONDS * 1000 ) {
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'pauseEpoch'} - CHUNK_SECONDS * 1000 );
+							$placedByEpoch = 1;
+							$v->{'startMode'} = 'resume after pause';
+						} else {
+							$self->setM3U8Array($epoch);
+							$v->{'startMode'} = 'live (paused position no longer available)';
+						}
+					} elsif ( $v->{'resumeEpoch'} && !$v->{'isSeeking'} ) {
 						# [dj-patch 9] after an early end by error start at the later of: right after the last
 						# segment the player received (no repeat), or the normal live point (no lag after a
 						# long outage; the gap is skipped)
@@ -1056,10 +1154,16 @@ sub sysread {
 						# The previous track runs a few segments past the programme end, and those segments
 						# were played again when the next programme started at its first segment.
 						my $last = $song->pluginData('lastSegEpoch') || 0;
-						if ( $last && ( (time() * 1000) - $last ) < (RESUME_WINDOW * 1000) ) {
+						my $behind = $last ? time() - $last / 1000 : 0;
+						if ( $last && $behind <= $v->{'bufferLength'} + NEXT_LIVE_MARGIN ) {
 							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last );
 							$placedByEpoch = 1;
 							$v->{'startMode'} = 'continue with next programme after last segment';
+						} elsif ($last) {
+							# [dj-patch 15] behind live (after a pause or a seek): the old programme played to its
+							# end, the new one starts live
+							$self->setM3U8Array($epoch);
+							$v->{'startMode'} = sprintf( 'live at programme change (was %d s behind)', $behind );
 						} else {
 							$v->{'arrayPlace'} = 6;
 						}
@@ -1071,7 +1175,7 @@ sub sysread {
 						main::DEBUGLOG && $log->is_debug && $log->debug("Reducing start point to allow startup");
 					}
 
-					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
+					$self->setTimings( $self->_secondsIn( \@m3u8arr ) );
 					$v->{'setTimings'} = 1;
 
 					# [dj-patch 7] log where we start and how far that is behind live
@@ -1102,7 +1206,7 @@ sub sysread {
 				}
 
 				if ((!$v->{'setTimings'}) && $v->{'duration'} ) {
-					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
+					$self->setTimings( $self->_secondsIn( \@m3u8arr ) );
 					$v->{'setTimings'} = 1;
 				}
 
@@ -1125,11 +1229,13 @@ sub sysread {
 				my $url = _replaceUrl($v->{'m3u8'},$segLine);
 				# [dj-patch 11] real length of this segment from its #EXTINF line
 				my $segSecs = ( ( $m3u8arr[ $v->{'arrayPlace'} - 1 ] // '' ) =~ /^#EXTINF:\s*([\d.]+)/ && $1 > 0 ) ? $1 : CHUNK_SECONDS;
-				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
+				main::DEBUGLOG && $log->is_debug && $log->debug("Now at $v->{'arrayPlace'}");
 				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
 
 
 				$v->{'arrayPlace'} += 2;
+				$v->{'prevReqSegEpoch'} = $v->{'reqSegEpoch'};    # [dj-patch 14]
+				$v->{'reqSegEpoch'} = _segEpoch($segLine) || $v->{'reqSegEpoch'};
 
 				Slim::Networking::SimpleAsyncHTTP->new(
 					sub {
@@ -1157,8 +1263,13 @@ sub sysread {
 						# [dj-patch 13] in-band track info: note where the track changes
 						$self->_noteInBand( $segLine, substr( ${ $http->contentRef }, 0, $bytesused ) );
 
-						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
-							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
+						# [dj-patch 16] end of programme by time (a little past the programme end), not by line
+						# number: line numbers shift once the playlist is a sliding window
+						my $segEnd = ( _segEpoch($segLine) / 1000 ) + $segSecs;
+						# [dj-patch 17] or the playlist is final (#EXT-X-ENDLIST) and this was its last segment
+						if ( ( $v->{'progEnd'} && _segEpoch($segLine) && $segEnd > $v->{'progEnd'} + END_OVERHANG )
+							|| ( $v->{'playlistEnded'} && $v->{'arrayPlace'} >= scalar( @{ $v->{'m3u8Arr'} || [] } ) - 1 ) ) {
+							main::DEBUGLOG && $log->is_debug && $log->debug("Programme end reached, end streaming");
 							$v->{'streaming'} = 0;
 							$song->pluginData( endMark => { reason => 'programme', time => time() } );    # [dj-patch 3]
 						}
@@ -1169,7 +1280,7 @@ sub sysread {
 
 					# Called when no response was received or an error occurred.
 					sub {
-						$log->warn("error: $_[1]");
+						main::DEBUGLOG && $log->is_debug && $log->debug("error: $_[1]");    # [dj-patch 17] the retry line below says it all
 						$v->{'retryCount'}++;
 
 						if ($v->{'retryCount'} > RETRY_LIMIT) {
@@ -1182,6 +1293,7 @@ sub sysread {
 							$log->warn("Failed to connect to $url ($_[1]) retry $v->{'retryCount'} in $delay s");
 							$v->{'retryAt'} = time() + $delay;
 							$v->{'arrayPlace'} -= 2;
+							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};    # [dj-patch 14] not delivered
 						}
 
 						$v->{'fetching'} = 0;
@@ -1248,38 +1360,42 @@ sub sysread {
 							$v->{'m3u8Arr'} =$in;
 							$v->{'lastm3u8'} = time();
 
-							# [dj-patch 2] after switching from the temporary to the real programme playlist the
-							# line numbers no longer match, so find our place again by segment time
-							if ( $v->{'realign'} ) {
-								$v->{'realign'} = 0;
-								my $old = $v->{'arrayPlace'};
-								$v->{'arrayPlace'} = $v->{'lastSegEpoch'} ? _placeAfterEpoch( $in, $v->{'lastSegEpoch'} ) : 6;
-								$v->{'setTimings'} = 0;
-								$log->warn("Realigned in real programme playlist from position $old to $v->{'arrayPlace'}");
+							# [dj-patch 16] Our place in the playlist is always the segment after the last one
+							# requested, found by segment time. Line numbers are not stable: they differ between
+							# the temporary and the real programme playlist, and once a programme is longer than
+							# Global keeps (about 4 hours) the playlist becomes a sliding window.
+							if ( $v->{'reqSegEpoch'} ) {
+								my $place = _placeAfterEpoch( $in, $v->{'reqSegEpoch'} );
+								if ( $place != $v->{'arrayPlace'} ) {
+									main::DEBUGLOG && $log->is_debug && $log->debug("Position by segment time: $v->{'arrayPlace'} -> $place");
+									$v->{'arrayPlace'} = $place;
+								}
 							}
 
 							my @lastCheckArr = @{$v->{'m3u8Arr'}};
 							main::DEBUGLOG && $log->is_debug && $log->debug('last item  ' . $lastCheckArr[-1]);
 
 							if (@lastCheckArr && ($lastCheckArr[-1] // '') eq END_OF_M3U8) {    # [dj-patch 4] empty playlist
-								main::DEBUGLOG && $log->is_debug && $log->debug('New last array from ' . $v->{'lastArr'});
-								$v->{'lastArr'} = (scalar @lastCheckArr) - 2;
-								main::DEBUGLOG && $log->is_debug && $log->debug('setting last array to ' . $v->{'lastArr'});
-								if ( $v->{'arrayPlace'} > $v->{'lastArr'} ) {
+								# [dj-patch 17] the playlist is final: end when no segment is left after our place
+								$v->{'playlistEnded'} = 1;
+								if ( $v->{'arrayPlace'} >= ( scalar @lastCheckArr ) - 1 ) {
 									main::DEBUGLOG && $log->is_debug && $log->debug('Already got last item, ending streaming');
 									$v->{'streaming'} = 0;
 									$song->pluginData( endMark => { reason => 'programme', time => time() } );    # [dj-patch 3]
 								}
 
 							} else {
-								if ( $v->{'lastArraySize'} == scalar @{ $v->{'m3u8Arr'} } ) {    # [dj-patch] count elements, not the reference
-									main::DEBUGLOG && $log->is_debug && $log->debug('Same array size ' . $v->{'lastArraySize'} );
+								# [dj-patch 14] nothing new when the last line is unchanged (the size stays the same
+								# once the playlist is a sliding window)
+								if ( ( $lastCheckArr[-1] // '' ) eq $v->{'lastLastItem'} ) {
+									main::DEBUGLOG && $log->is_debug && $log->debug('No new segment yet');
 									$v->{'m3u8Delay'} = 2;
 								} else {
 									main::DEBUGLOG && $log->is_debug && $log->debug('standard m3u8 wait');
 									$v->{'m3u8Delay'} = 9;
 								}
-								$v->{'lastArraySize'} = scalar @{ $v->{'m3u8Arr'} };    # [dj-patch]
+								$v->{'lastLastItem'}  = $lastCheckArr[-1] // '';         # [dj-patch 14]
+								$v->{'playlistEnded'} = 0;
 							}
 							$v->{'fetching'} = 0;
 

@@ -1,6 +1,55 @@
+diff -ruN orig/GlobalPlayerUK/GlobalPlayerFeeder.pm new/GlobalPlayerUK/GlobalPlayerFeeder.pm
+--- orig/GlobalPlayerUK/GlobalPlayerFeeder.pm	2026-11-29 16:30:27.170189229 +0100
++++ new/GlobalPlayerUK/GlobalPlayerFeeder.pm	2026-12-13 09:26:39.429021878 +0100
+@@ -165,7 +165,11 @@
+ 	Slim::Networking::SimpleAsyncHTTP->new(
+ 		sub {
+ 			my $http = shift;
+-			$parser->( $http, $callback, $cacheIndex, $extra );
++			# [dj-patch 17] a malformed or unexpected answer from Global must not kill the menu
++			eval { $parser->( $http, $callback, $cacheIndex, $extra ); 1 } or do {
++				$log->error("Could not read Global Player data for $call: $@");
++				$callback->( [ { name => 'Global Player data could not be read, please try again later', type => 'text' } ] );
++			};
+ 		},
+ 
+ 		# Called when no response was received or an error occurred.
+@@ -627,7 +631,8 @@
+ 	Slim::Networking::SimpleAsyncHTTP->new(
+ 		sub {
+ 			my $http = shift;
+-			my $JSON = decode_json ${ $http->contentRef };
++			my $JSON = eval { decode_json ${ $http->contentRef } };    # [dj-patch 17]
++			return $cbN->() unless ref $JSON eq 'HASH' && $JSON->{streamUrl};
+ 			$cbY->($JSON->{streamUrl});
+ 		},
+ 
+@@ -652,8 +657,10 @@
+ 	Slim::Networking::SimpleAsyncHTTP->new(
+ 		sub {
+ 			my $http = shift;
+-			my $JSON = decode_json ${ $http->contentRef };
+-			$cbY->($JSON->{playback}[0]->{url});
++			my $JSON = eval { decode_json ${ $http->contentRef } };    # [dj-patch 17]
++			my $url = eval { $JSON->{playback}[0]->{url} };
++			return $cbN->() unless $url;
++			$cbY->($url);
+ 		},
+ 
+ 		# Called when no response was received or an error occurred.
+@@ -679,7 +686,8 @@
+ 	Slim::Networking::SimpleAsyncHTTP->new(
+ 		sub {
+ 			my $http = shift;
+-			my $JSON = decode_json ${ $http->contentRef };
++			my $JSON = eval { decode_json ${ $http->contentRef } };    # [dj-patch 17]
++			return $cbN->() unless ref $JSON eq 'HASH' && $JSON->{file_url};
+ 			$cbY->(
+ 				{
+ 					name => $JSON->{title},
 diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHandler.pm
 --- orig/GlobalPlayerUK/ProtocolHandler.pm	2026-11-29 16:30:27.171407480 +0100
-+++ new/GlobalPlayerUK/ProtocolHandler.pm	2026-12-08 14:17:29.420398417 +0100
++++ new/GlobalPlayerUK/ProtocolHandler.pm	2026-12-13 09:31:52.230305930 +0100
 @@ -30,6 +30,7 @@
  use HTTP::Date;
  
@@ -9,7 +58,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  
  use Slim::Utils::Log;
  use Slim::Utils::Errno;
-@@ -45,7 +46,12 @@
+@@ -45,7 +46,15 @@
  use constant DATA_CHUNK => 128 * 1024;
  use constant CHUNK_SECONDS => 9.98;
  use constant END_OF_M3U8 => '#EXT-X-ENDLIST';
@@ -18,12 +67,15 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +use constant RETRY_MAX_DELAY => 8;        # [dj-patch] max seconds between segment / playlist retries
 +use constant WS_RETRY_MAX_DELAY => 15;    # [dj-patch] max seconds between programme web socket retries
 +use constant RESUME_WINDOW => 600;        # [dj-patch 2] resume after the last delivered segment if it is at most this old (s)
++use constant PAUSE_MAX => 12600;           # [dj-patch 15] resume a pause only if the position is at most this old (s); Global keeps ~4 h
++use constant NEXT_LIVE_MARGIN => 90;       # [dj-patch 15] at a programme change, go live when more than buffer + this behind (s)
++use constant END_OVERHANG => 20;           # [dj-patch 16] deliver this many seconds past the programme end (s)
 +use constant NEXT_WINDOW => 300;          # [dj-patch 3] our own end-of-track mark is only valid this long (s)
 +use constant TRACK_WS_MAX_DELAY => 60;    # [dj-patch 5] max seconds between track meta data web socket retries
  
  
  Slim::Player::ProtocolHandlers->registerHandler('globalplayer', __PACKAGE__);
-@@ -117,7 +123,21 @@
+@@ -117,7 +126,21 @@
  
  	main::INFOLOG && $log->is_info && $log->info("Request for next track " . $masterUrl);
  	my $props = $song->pluginData('props');
@@ -46,7 +98,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  		main::INFOLOG && $log->is_info && $log->info("Continue to next programme");
  		my $oldm3u8 = $props->{m3u8};
  		my $oldFinish = $props->{finish};
-@@ -125,6 +145,7 @@
+@@ -125,6 +148,7 @@
  			oldm3u8 => $oldm3u8,
  			m3u8	=>	'',
  			isContinue => 1,
@@ -54,22 +106,33 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  			havem3u8 => 0,
  			oldFinishTime => $oldFinish,
  			schedule  => '',
-@@ -171,6 +192,14 @@
+@@ -171,8 +195,23 @@
  
  	main::DEBUGLOG && $log->is_debug && $log->debug('close called');
  
+-	if ($v->{'trackWS'} && $v->{'trackWS'}->isOpen()) {
+-		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}');
++	# [dj-patch 15] remember the broadcast time the player is at, for a resume after a pause
++	if ( $v && !$v->{'closed'} ) {
++		my $at = eval { $self->_playingBroadcastTime() };
++		# always overwrite, so an older position from an earlier close is never used
++		${*$self}{'song'}->pluginData( pausePos => $at ? { epoch => $at, at => time() } : undef ) if ${*$self}{'song'};
++	}
++
 +	# [dj-patch] stop any pending programme web socket retry and close it if still open
 +	$v->{'closed'} = 1;
 +	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
-+	if ($v->{'ws'} && $v->{'ws'}->isOpen()) {
++	if ($v->{'ws'}) {
 +		$v->{'ws'}->endListenAsync();
-+		$v->{'ws'}->close();
++		$v->{'ws'}->close();    # [dj-patch 17] also stops a connect that is still in progress
 +	}
 +
- 	if ($v->{'trackWS'} && $v->{'trackWS'}->isOpen()) {
- 		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}');
++	if ($v->{'trackWS'}) {
++		$v->{'trackWS'}->send('{"actions":[{"type":"unsubscribe","stream_id":"' . $v->{'stationId'} . '"}]}') if $v->{'trackWS'}->isOpen();
  		$v->{'trackWS'}->close();
-@@ -200,16 +229,22 @@
+ 	}
+ 
+@@ -200,16 +239,22 @@
  	my @arr = @{$v->{'m3u8Arr'} };
  
  	main::DEBUGLOG && $log->is_debug && $log->debug('starting ' . ((scalar @arr) - 1));
@@ -97,7 +160,64 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  
  	return;
  }
-@@ -283,6 +318,18 @@
+@@ -224,6 +269,36 @@
+ }
+ 
+ 
++# [dj-patch 17] the programme being played: start and end (epoch s), and the track length for LMS
++sub _setProgramme {
++	my ( $self, $start, $end, $seconds ) = @_;
++	my $v = $self->vars;
++	$seconds //= ( $start && $end ) ? $end - $start : 0;
++	$v->{'progStart'} = $start || 0;
++	$v->{'progEnd'}   = $end   || 0;
++	$v->{'duration'}  = $seconds + CHUNK_SECONDS;
++	main::DEBUGLOG && $log->is_debug && $log->debug("Programme from $v->{'progStart'} to $v->{'progEnd'}, duration $seconds");
++	return;
++}
++
++
++# [dj-patch 16] seconds into the programme at the current position, from the segment time; the line
++# number only as a fallback
++sub _secondsIn {
++	my ( $self, $arr ) = @_;
++	my $v  = $self->vars;
++	my $ep = _segEpoch( $arr->[ $v->{'arrayPlace'} ] // '' );
++	if ( !$ep ) {    # past the end: the last segment, plus its length
++		for ( my $i = $#$arr ; $i >= 6 ; $i-- ) { if ( my $e = _segEpoch( $arr->[$i] ) ) { $ep = $e + CHUNK_SECONDS * 1000; last } }
++	}
++	if ( $ep && $v->{'progStart'} ) {
++		my $s = $ep / 1000 - $v->{'progStart'};
++		return $s if $s >= 0;
++	}
++	return ( ( $v->{'arrayPlace'} - 6 ) / 2 ) * CHUNK_SECONDS;
++}
++
++
+ sub setTimings {
+ 	my $self = shift;
+ 	my $secondsIn = shift;
+@@ -236,11 +311,14 @@
+ 
+ 	#fix progress bar
+ 
+-	$client->playingSong()->can('startOffset')
+-	  ? $client->playingSong()->startOffset($secondsIn)
+-	  : ( $client->playingSong()->{startOffset} = $secondsIn );
+-	$client->master()->remoteStreamStartTime( time() - $secondsIn );
+-	$client->playingSong()->duration( $v->{'duration'} );
++	# [dj-patch 16] this stream's song, which is not yet the playing song when the next programme is
++	# streamed while the previous one still plays
++	$song->can('startOffset')
++	  ? $song->startOffset($secondsIn)
++	  : ( $song->{startOffset} = $secondsIn );
++	my $playing = $client->can('playingSong') ? $client->playingSong() : undef;
++	$client->master()->remoteStreamStartTime( time() - $secondsIn ) if $playing && $playing == $song;
++	$song->duration( $v->{'duration'} );
+ 	$song->track->secs( $v->{'duration'});
+ 	Slim::Music::Info::setDelayedCallback( $client, sub { Slim::Control::Request::notifyFromArray( $client, ['newmetadata'] ); }, 'output-only' );
+ 
+@@ -283,6 +361,36 @@
  		main::DEBUGLOG && $log->is_debug && $log->debug("Restarting at beginning of track");
  	}
  
@@ -105,7 +225,25 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +	# drop) or powers on is LMS trying to continue where it was. For live radio we go live instead.
 +	# A seek by the user (rewind, scrub) does not come through these code paths and is kept.
 +	my $origin = _startOrigin();    # [dj-patch 7]
-+	if ($startTime && _calledFromReconnectOrPowerOn()) {
++	my $pauseEpoch = 0;             # [dj-patch 15]
++	if ( $startTime && $origin eq 'resume-after-pause' ) {
++		# [dj-patch 15] Resume where the player was paused, as long as that is in the programme that is
++		# still on and Global still has the audio. The position is the broadcast time the player was
++		# playing when LMS closed the stream (recorded in close()), not LMS's elapsed time, which is only
++		# an estimate. The next programme change then goes back to live.
++		my $pp = $song->pluginData('pausePos');
++		my $finish = str2time( $props->{'finish'} || '' ) || 0;
++		if ( ref $pp eq 'HASH' && $pp->{'epoch'} && $finish > time() && ( time() - $pp->{'epoch'} ) < PAUSE_MAX ) {
++			$pauseEpoch = int( $pp->{'epoch'} * 1000 );
++			my @t = localtime( int $pp->{'epoch'} );
++			$log->warn( sprintf( "Resume after pause at broadcast time %02d:%02d:%02d", @t[ 2, 1, 0 ] ) );
++		} else {
++			$log->warn("Resume after pause: programme has ended or position unknown, starting live");
++		}
++		$song->pluginData( pausePos => undef );
++		$startTime = 0;
++		$isSeeking = 0;
++	} elsif ($startTime && _calledFromReconnectOrPowerOn()) {
 +		# [dj-patch 7] also after a pause: LMS closes the stream once the player buffer is full and
 +		# then seeks back to the pause position on resume, which played the radio minutes behind live
 +		$log->warn("Start requested by $origin, ignoring resume position $startTime s and starting live");
@@ -116,7 +254,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  	if ($startTime) {
  		main::DEBUGLOG && $log->is_debug && $log->debug("Proposed Seek $startTime  -  offset $seekdata->{'timeOffset'}   ");
  
-@@ -295,27 +342,23 @@
+@@ -295,27 +403,23 @@
  		}
  	}
  
@@ -153,7 +291,13 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  	}
  
  	${*$self}{contentType} = 'aac';
-@@ -342,11 +385,25 @@
+@@ -336,17 +440,35 @@
+ 		'havem3u8' => 0,		# Indicator to show that we have the M3U8 URL
+ 		'onlyMaster' => 0,		# Indicator to show that we have the M3U8 URL
+ 		'lastm3u8' => 0,		# The time we last retrieved the contents of the M3U8
+-		'lastArraySize' => 0,
+ 		'oldFinishTime' => $props->{oldFinishTime},    #The time the last programme finishied
+-		'lastArr' => 0,			# The position of the last audio chunk in the current M3U8 array
  		'isContinue' => $props->{isContinue},   #Indicator that we are continueing to the next live programme (track)
  		'setTimings' => 0,		#Indicator that we have set the current programme timings
  		'headers'	=> 0,		#M3U8 headers for http checking
@@ -165,31 +309,53 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +		'resumeEpoch' => $resumeEpoch,	# [dj-patch 2] resume after this segment epoch (ms) on first fetch
 +		'startMode' => '',		# [dj-patch 9] how the start position was chosen (for the log)
 +		'lastSegEpoch' => 0,		# [dj-patch 2] epoch (ms) of the last segment delivered to the player
++		'reqSegEpoch' => 0,		# [dj-patch 14] epoch (ms) of the last segment requested (in flight or delivered)
++		'prevReqSegEpoch' => 0,		# [dj-patch 14] value before that request, restored when it fails
++		'playlistEnded' => 0,		# [dj-patch 17] the last playlist read ended with #EXT-X-ENDLIST
++		'lastLastItem' => '',		# [dj-patch 14] last line of the previous playlist read
 +		'segLog' => [],			# [dj-patch 11] [stream position (s), broadcast time (s)] per delivered segment
 +		'deliveredSecs' => 0,		# [dj-patch 11] audio seconds delivered to the player in this stream
 +		'id3Changes' => [],		# [dj-patch 13] [track id or '' (no track), broadcast time] where the in-band track info changes
 +		'id3Key' => undef,		# [dj-patch 13] track id of the last delivered segment ('' = none, undef = no in-band info yet)
 +		'pendingMeta' => undef,		# [dj-patch 13] display change waiting for its segment to arrive
-+		'realign' => 0,			# [dj-patch 2] re-find our place by epoch in the next playlist read
++		'progStart' => 0,		# [dj-patch 16] programme start (epoch s) of the playlist being played
++		'progEnd' => 0,			# [dj-patch 16] programme end (epoch s)
  		'trackWS' => 0,			# The web socket where we get the track information
 +		'trackWSRetries' => 0,		# [dj-patch 5] failed track web socket connects in a row
  		'trackData' => '',		# Where we hold the track data
  		'lastTrackData' => time(),	# Time we got the last track
  		'isSeeking' => $isSeeking,	# Are we starting as a result of a seek
++		'pauseEpoch' => $pauseEpoch,	# [dj-patch 15] resume at this broadcast time (ms) after a pause
 +		'origin' => $origin,		# [dj-patch 7] which LMS code path started this stream (for the log)
  		'seekOffset'=> $startTime,	# The seek offset
  		'bufferLength' => $bufferLength,	# The preferences for how much buffer time from live edge we use
  		'm3u8Delay'	=> 8,		# The seconds between checking for new m3u8 content, this reduces if nothing new.
-@@ -354,11 +411,41 @@
+@@ -354,74 +476,210 @@
  	};
  
  	#Kick off looking for m3u8
 +	$self->_startMetaWS();
-+
+ 
+-	if ($connected) {
+-		$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
 +	return $self;
 +}
-+
-+
+ 
+-		$ws->listenAsync(			
+-			sub {
+-				my $readin = shift;
+-				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
+-				if (! $self->inboundMetaData($readin))  {
+-					#unsubscribe and resubscribe to trigger again
+-					$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
+-					$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
+-				}
+-			},
+-			sub {
+-				$log->warn("Failed to read WebSocket for Track Meta Data");
+-			},
+-		);
+ 
 +# [dj-patch] Connect to the programme web socket and subscribe. On failure (connect failed,
 +# or the socket breaks before we have the m3u8) retry with back-off instead of giving up,
 +# which previously left the stream waiting forever for data that never came.
@@ -199,46 +365,51 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +
 +	return if $v->{'havem3u8'} || $v->{'closed'};
 +
-+	my $heraldid  = $v->{'stationId'};
-+	my $connected = 0;
++	my $heraldid = $v->{'stationId'};
 +
-+	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new( 'wss://metadata.musicradio.com/v2/now-playing',
++	# [dj-patch 17] asynchronous connect: subscribe once the connection is up
++	# (a callback can come before connectAsync returns; then the object it returns is not kept)
++	my $settled = 0;
++	my $pending = Plugins::GlobalPlayerUK::simpleAsyncWS->connectAsync( 'wss://metadata.musicradio.com/v2/now-playing',
 +		sub {
++			my $ws = shift;
++			$settled = 1;
 +			main::DEBUGLOG && $log->is_debug && $log->debug("Connect Succeeeded");
-+			$connected = 1;
++			if ( $v->{'closed'} || $v->{'havem3u8'} ) {
++				$ws->close();
++				return;
++			}
++			$v->{'ws'} = $ws;
++			$v->{'wsRetries'} = 0;
++			$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
++
++			$ws->listenAsync(
++				sub {
++					my $readin = shift;
++					main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
++					if (! $self->inboundMetaData($readin))  {
++						#unsubscribe and resubscribe to trigger again
++						$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
++						$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
++					}
++				},
++				sub {
++					$log->warn("Failed to read WebSocket for programme meta data");
++					$self->_retryMetaWS() if !$v->{'havem3u8'};
++				},
++			);
 +		},
 +		sub {
-+			$log->error("Failed to Connect to web socket");
-+			return;
++			$settled = 1;
++			$log->error("Failed to Connect to web socket: " . ( $_[0] // '' ));
++			$self->_retryMetaWS();
 +		},
 +	);
-+	$v->{'ws'} = $ws;
- 
- 	if ($connected) {
-+		$v->{'wsRetries'} = 0;
- 		$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
- 
--		$ws->listenAsync(			
-+		$ws->listenAsync(
- 			sub {
- 				my $readin = shift;
- 				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
-@@ -369,13 +456,97 @@
- 				}
- 			},
- 			sub {
--				$log->warn("Failed to read WebSocket for Track Meta Data");
-+				$log->warn("Failed to read WebSocket for programme meta data");
-+				$self->_retryMetaWS() if !$v->{'havem3u8'};
- 			},
- 		);
-+	} else {
-+		$self->_retryMetaWS();
-+	}
++	$v->{'ws'} = $pending unless $settled;
 +
 +	return;
 +}
- 
++
 +
 +sub _retryMetaWS {
 +	my $self = shift;
@@ -248,7 +419,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +
 +	if ($v->{'ws'}) {
 +		$v->{'ws'}->endListenAsync();
-+		$v->{'ws'}->close() if $v->{'ws'}->isOpen();
++		$v->{'ws'}->close();    # [dj-patch 17] also stops a connect that is still in progress
  	}
 +	$v->{'ws'} = 0;
  
@@ -274,7 +445,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +# [dj-patch 6] true when we are (synchronously) inside LMS's player reconnect or power-on resume handling
 +sub _calledFromReconnectOrPowerOn {
 +	my $o = _startOrigin();
-+	return ( $o eq 'reconnect' || $o eq 'power-on' || $o eq 'resume-after-pause' || $o eq 'rebuffer-failed' ) ? 1 : 0;
++	return ( $o eq 'reconnect' || $o eq 'power-on' || $o eq 'rebuffer-failed' ) ? 1 : 0;    # [dj-patch 15] not after a pause
 +}
 +
 +
@@ -323,45 +494,125 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  }
  
  
-@@ -384,6 +555,8 @@
+ sub trackMetaData {
+ 	my $self = shift;
  	my $v   = $self->vars;
- 	my $connected = 0;
- 
-+	return if $v->{'closed'};    # [dj-patch 5] stream already closed by LMS
+-	my $connected = 0;
 +
++	return if $v->{'closed'};    # [dj-patch 5] stream already closed by LMS
+ 
  	#Do we have a websocket ?
  	if (!$v->{'trackWS'}) {
- 		$v->{'trackWS'} = Plugins::GlobalPlayerUK::simpleAsyncWS->new('ws://metadata.musicradio.com/v2/now-playing',		
-@@ -398,6 +571,7 @@
- 		);
- 
- 		if ($connected) {
-+			$v->{'trackWSRetries'} = 0;    # [dj-patch 5]
- 			$v->{'trackWS'}->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');			
- 			$v->{'trackWS'}->listenAsync(
- 				sub {
-@@ -415,9 +589,20 @@
+-		$v->{'trackWS'} = Plugins::GlobalPlayerUK::simpleAsyncWS->new('ws://metadata.musicradio.com/v2/now-playing',		
+-			sub {
+-					main::DEBUGLOG && $log->is_debug && $log->debug("Connected to track WS");
+-					$connected = 1;
+-					
+-			},
++		# [dj-patch 17] asynchronous connect: subscribe once the connection is up
++		# (a callback can come before connectAsync returns; then the object it returns is not kept)
++		my $settled = 0;
++		my $pending = Plugins::GlobalPlayerUK::simpleAsyncWS->connectAsync('ws://metadata.musicradio.com/v2/now-playing',
+ 			sub {
+-				$log->error("Failed to Connect to track web socket");
+-			}
+-		);
+-
+-		if ($connected) {
+-			$v->{'trackWS'}->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');			
+-			$v->{'trackWS'}->listenAsync(
+-				sub {
+-					my $buf = shift;
+-					main::DEBUGLOG && $log->is_debug && $log->debug("Message received from web socket");					
+-					$self->inboundTrackMetaData($buf);					
+-				},
+-				sub {
++				my $ws = shift;
++				$settled = 1;
++				main::DEBUGLOG && $log->is_debug && $log->debug("Connected to track WS");
++				if ( $v->{'closed'} ) {
++					$ws->close();
++					return;
++				}
++				$v->{'trackWS'} = $ws;
++				$v->{'trackWSRetries'} = 0;    # [dj-patch 5]
++				$ws->send('{"actions":[{"type":"subscribe","service":"' . $v->{'stationId'} . '"}]}');
++				$ws->listenAsync(
++					sub {
++						my $buf = shift;
++						main::DEBUGLOG && $log->is_debug && $log->debug("Message received from web socket");
++						$self->inboundTrackMetaData($buf);
++					},
++					sub {
+ 						$log->warn("Failed to read WebSocket");
+-						$v->{'trackWS'}->endListenAsync();
+-						$v->{'trackWS'}->close();
+-						$connected = 0;
++						$ws->endListenAsync();
++						$ws->close();
+ 						$v->{'trackWS'} = 0;
++						return if $v->{'closed'};
+ 						# start listening to track meta data in 30 seconds
++						Slim::Utils::Timers::killTimers($self, \&trackMetaData);
  						Slim::Utils::Timers::setTimer($self, time() + 30, \&trackMetaData);
- 				}
- 			);
-+			Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # [dj-patch 5] no duplicate heartbeat timers after a reconnect
- 			$self->sendHeartBeat() if $connected;
- 		} else {
- 			$log->error("Could not listen for track meta data ");
+-				}
+-			);
+-			$self->sendHeartBeat() if $connected;
+-		} else {
+-			$log->error("Could not listen for track meta data ");
+-		}
+-		
++					}
++				);
++				Slim::Utils::Timers::killTimers($self, \&sendHeartBeat);    # [dj-patch 5] no duplicate heartbeat timers after a reconnect
++				$self->sendHeartBeat();
++			},
++			sub {
++				$settled = 1;
++				$log->error("Failed to Connect to track web socket: " . ( $_[0] // '' ));
 +
-+			# [dj-patch 5] drop the failed socket (it blocked any later attempt) and retry with back-off,
-+			# instead of showing only the programme info until the next programme
-+			$v->{'trackWS'}->close() if $v->{'trackWS'}->isOpen();
-+			$v->{'trackWS'} = 0;
-+			$v->{'trackWSRetries'}++;
-+			my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
-+			$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
-+			Slim::Utils::Timers::killTimers($self, \&trackMetaData);
-+			Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
- 		}
- 		
++				# [dj-patch 5] drop the failed socket (it blocked any later attempt) and retry with back-off,
++				# instead of showing only the programme info until the next programme
++				$v->{'trackWS'} = 0;
++				return if $v->{'closed'};
++				$v->{'trackWSRetries'}++;
++				my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
++				$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
++				Slim::Utils::Timers::killTimers($self, \&trackMetaData);
++				Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
++			}
++		);
++		$v->{'trackWS'} = $pending unless $settled;
  	}
-@@ -451,9 +636,10 @@
+-	
++
+ 	return;
+ }
+ 
+@@ -434,7 +692,11 @@
+ 	my $client = ${*$self}{'client'};
+ 
+ 	if ( length($metaData) > 5 ) {
+-		my $json = decode_json($metaData);
++		my $json = eval { decode_json($metaData) };    # [dj-patch 17] ignore unreadable messages
++		if ( ref $json ne 'HASH' ) {
++			$log->warn('Unreadable message from Global ignored: ' . substr( $metaData, 0, 200 ));
++			return;
++		}
+ 		my $props = $song->pluginData('props');
+ 		
+ 		if ($v->{'tempm3u8'} == 1 && $json->{current_show}->{start} ne $props->{'start'}) {
+@@ -442,18 +704,15 @@
+ 			$props = generateProps($json);
+ 			$song->pluginData( props   => $props );
+ 
+-			my $seconds = str2time($props->{'finish'}) - str2time($props->{'start'});
+-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
+-
+-			$v->{'lastArr'} = $lastArray;
+-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
++			$self->_setProgramme( str2time($props->{'start'}), str2time($props->{'finish'}) );    # [dj-patch 17]
+ 			
  			$v->{'m3u8'} = $props->{'m3u8'};
  			$v->{'havem3u8'} = 1;
  			$v->{'tempm3u8'} = 0;
@@ -369,11 +620,11 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +			$v->{'setTimings'} = 0;
  
  			$v->{'onlyMaster'} = 1;
-+			$v->{'realign'} = 1;    # [dj-patch 2] re-find position by time once the real playlist is read
++			# [dj-patch 16] the position in the real playlist is found by segment time on its first read
  		}
  
  		if ( $json->{'now_playing'}->{'type'} eq 'track') {
-@@ -464,42 +650,41 @@
+@@ -464,42 +723,41 @@
  			main::DEBUGLOG && $log->is_debug && $log->debug("NEW TRACK ...  $track");
  
  
@@ -432,7 +683,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  				);
  			}
  		}
-@@ -511,6 +696,200 @@
+@@ -511,6 +769,216 @@
  }
  
  
@@ -539,6 +790,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +		$v->{'pendingMeta'} = $pending;
 +		Slim::Utils::Timers::setTimer( ${*$self}{'client'}, time() + 20, sub {
 +			return unless $v->{'pendingMeta'} && $v->{'pendingMeta'} == $pending;
++			return unless $self->_songActive();    # [dj-patch 17]
 +			$v->{'pendingMeta'} = undef;
 +			$self->_scheduleAt( undef, $cb, 'no in-band change found' );
 +		} );
@@ -569,6 +821,20 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +	main::DEBUGLOG && $log->is_debug && $log->debug("In-band track change to '$key' at broadcast time $at");
 +	$self->_resolvePendingMeta($key);
 +	return;
++}
++
++
++# [dj-patch 17] true while this stream's song is still playing or being streamed for this player
++sub _songActive {
++	my $self   = shift;
++	my $client = ${*$self}{'client'} or return 0;
++	my $song   = ${*$self}{'song'}   or return 0;
++	for my $m (qw(playingSong streamingSong)) {
++		next unless $client->can($m);
++		my $s = $client->$m();
++		return 1 if $s && $s == $song;
++	}
++	return 0;
 +}
 +
 +
@@ -624,7 +890,8 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +	main::DEBUGLOG && $log->is_debug && $log->debug( sprintf( "Meta data shown in %.1f s (%s)", $delay, $source ) );
 +	Slim::Utils::Timers::setTimer( $client, $when, sub {
 +		$entry->{'done'} = 1;
-+		$cb->() unless $entry->{'cancelled'};
++		# [dj-patch 17] not after the listener moved to another station or track
++		$cb->() unless $entry->{'cancelled'} || !$self->_songActive();
 +	} );
 +	return;
 +}
@@ -633,7 +900,59 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  sub sendHeartBeat {
  	my $self 	= shift;
  	my $v 		= $self->vars;
-@@ -633,7 +1012,8 @@
+@@ -530,7 +998,11 @@
+ 	my $client = ${*$self}{'client'};
+ 
+ 	if ( length($metaData) > 5 ) {
+-		my $json = decode_json($metaData);
++		my $json = eval { decode_json($metaData) };    # [dj-patch 17] ignore unreadable messages
++		if ( ref $json ne 'HASH' ) {
++			$log->warn('Unreadable message from Global ignored: ' . substr( $metaData, 0, 200 ));
++			return;
++		}
+ 		my $props = generateProps($json);
+ 		main::DEBUGLOG && $log->is_debug && $log->debug("we have m3u8 : ". $props->{m3u8});
+ 
+@@ -538,12 +1010,7 @@
+ 			|| ($v->{'isContinue'} && length $props->{m3u8} && ( $props->{'finish'} ne $v->{'oldFinishTime'}))) {
+ 
+ 
+-			my $seconds = str2time($props->{'finish'}) - str2time($props->{'start'});
+-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
+-
+-			$v->{'lastArr'} = $lastArray;
+-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
+-			main::DEBUGLOG && $log->is_debug && $log->debug("Last array : $lastArray duration $seconds");
++			$self->_setProgramme( str2time($props->{'start'}), str2time($props->{'finish'}) );    # [dj-patch 17]
+ 
+ 			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
+ 			$v->{'ws'}->close();
+@@ -564,12 +1031,9 @@
+ 			my $tempm3u8 = _createTemporarym3u8($props->{m3u8}, $v->{'oldFinishTime'} );
+ 
+ 
+-			my $seconds = 7400;
+-			my $lastArray = ((int($seconds/CHUNK_SECONDS) * 2 ) ) + 10; #Probably 2 too many, but we want overhang.
+-
+-			$v->{'lastArr'} = $lastArray;
+-			$v->{'duration'} = $seconds + CHUNK_SECONDS;
+-			main::DEBUGLOG && $log->is_debug && $log->debug("Last array : $lastArray duration $seconds");
++			# [dj-patch 17] the temporary playlist starts where the previous programme finished; its end is a guess
++			my $tStart = str2time( $v->{'oldFinishTime'} ) || 0;
++			$self->_setProgramme( $tStart, $tStart ? $tStart + 7400 : 0, 7400 );
+ 
+ 			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
+ 			$v->{'ws'}->close();
+@@ -587,7 +1051,7 @@
+ 
+ 		}
+ 	} else {
+-		$log->warn("No Meta Data JSON : Could be server ping");
++		main::DEBUGLOG && $log->is_debug && $log->debug("No Meta Data JSON : Could be server ping");    # [dj-patch 17] normal, not a warning
+ 	}
+ 	return;
+ }
+@@ -633,7 +1097,8 @@
  			if (   length $v->{'outBuf'} < MIN_OUT
  				&& !$v->{'fetching'}
  				&& $v->{'streaming'}
@@ -643,13 +962,26 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  				main::DEBUGLOG && $log->is_debug && $log->debug("Getting more data");
  				$v->{'fetching'} = 1;
  
-@@ -656,20 +1036,63 @@
+@@ -656,20 +1121,82 @@
  						main::DEBUGLOG && $log->is_debug && $log->debug("Seeking and using the time : $epoch ");
  					}
  
 -					if ((!$v->{'isContinue'}) || $v->{'isSeeking'} ) {
 +					my $placedByEpoch = 0;    # [dj-patch 9]
-+					if ( $v->{'resumeEpoch'} && !$v->{'isSeeking'} ) {
++					if ( $v->{'pauseEpoch'} ) {
++						# [dj-patch 15] resume after a pause: the segment that holds the paused position (at most
++						# one segment is heard again), if Global still has it; otherwise live
++						my ( $firstEp, $lastEp ) = ( 0, 0 );
++						for my $l (@m3u8arr) { my $e = _segEpoch($l) or next; $firstEp ||= $e; $lastEp = $e }
++						if ( $firstEp && $v->{'pauseEpoch'} >= $firstEp && $v->{'pauseEpoch'} <= $lastEp + CHUNK_SECONDS * 1000 ) {
++							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'pauseEpoch'} - CHUNK_SECONDS * 1000 );
++							$placedByEpoch = 1;
++							$v->{'startMode'} = 'resume after pause';
++						} else {
++							$self->setM3U8Array($epoch);
++							$v->{'startMode'} = 'live (paused position no longer available)';
++						}
++					} elsif ( $v->{'resumeEpoch'} && !$v->{'isSeeking'} ) {
 +						# [dj-patch 9] after an early end by error start at the later of: right after the last
 +						# segment the player received (no repeat), or the normal live point (no lag after a
 +						# long outage; the gap is skipped)
@@ -669,10 +1001,16 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +						# The previous track runs a few segments past the programme end, and those segments
 +						# were played again when the next programme started at its first segment.
 +						my $last = $song->pluginData('lastSegEpoch') || 0;
-+						if ( $last && ( (time() * 1000) - $last ) < (RESUME_WINDOW * 1000) ) {
++						my $behind = $last ? time() - $last / 1000 : 0;
++						if ( $last && $behind <= $v->{'bufferLength'} + NEXT_LIVE_MARGIN ) {
 +							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last );
 +							$placedByEpoch = 1;
 +							$v->{'startMode'} = 'continue with next programme after last segment';
++						} elsif ($last) {
++							# [dj-patch 15] behind live (after a pause or a seek): the old programme played to its
++							# end, the new one starts live
++							$self->setM3U8Array($epoch);
++							$v->{'startMode'} = sprintf( 'live at programme change (was %d s behind)', $behind );
 +						} else {
 +							$v->{'arrayPlace'} = 6;
 +						}
@@ -685,7 +1023,8 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  						main::DEBUGLOG && $log->is_debug && $log->debug("Reducing start point to allow startup");
  					}
  
- 					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
+-					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
++					$self->setTimings( $self->_secondsIn( \@m3u8arr ) );
  					$v->{'setTimings'} = 1;
 +
 +					# [dj-patch 7] log where we start and how far that is behind live
@@ -710,11 +1049,17 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  					if (!$v->{'isSeeking'} ) {
  
  						# start listening to track meta data in 15 seconds to give time to see programme
-@@ -683,7 +1106,25 @@
+@@ -679,16 +1206,36 @@
+ 				}
+ 
+ 				if ((!$v->{'setTimings'}) && $v->{'duration'} ) {
+-					$self->setTimings((($v->{'arrayPlace'} - 6) / 2) * CHUNK_SECONDS );
++					$self->setTimings( $self->_secondsIn( \@m3u8arr ) );
  					$v->{'setTimings'} = 1;
  				}
  
 -				my $url = _replaceUrl($v->{'m3u8'},$m3u8arr[$v->{'arrayPlace'}]);
+-				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
 +				if ( $v->{'arrayPlace'} >= scalar @m3u8arr ) {
 +					# [dj-patch 2] resumed at the live edge: next segment not published yet, wait for refresh
 +					main::DEBUGLOG && $log->is_debug && $log->debug("No segment at $v->{'arrayPlace'} yet, waiting for playlist refresh");
@@ -734,13 +1079,22 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +				my $url = _replaceUrl($v->{'m3u8'},$segLine);
 +				# [dj-patch 11] real length of this segment from its #EXTINF line
 +				my $segSecs = ( ( $m3u8arr[ $v->{'arrayPlace'} - 1 ] // '' ) =~ /^#EXTINF:\s*([\d.]+)/ && $1 > 0 ) ? $1 : CHUNK_SECONDS;
- 				main::DEBUGLOG && $log->is_debug && $log->debug("Now at  $v->{'arrayPlace'} ending at $v->{'lastArr'} ");
++				main::DEBUGLOG && $log->is_debug && $log->debug("Now at $v->{'arrayPlace'}");
  				main::DEBUGLOG && $log->is_debug && $log->debug("Getting $url");
  
-@@ -703,11 +1144,26 @@
+ 
+ 				$v->{'arrayPlace'} += 2;
++				$v->{'prevReqSegEpoch'} = $v->{'reqSegEpoch'};    # [dj-patch 14]
++				$v->{'reqSegEpoch'} = _segEpoch($segLine) || $v->{'reqSegEpoch'};
+ 
+ 				Slim::Networking::SimpleAsyncHTTP->new(
+ 					sub {
+@@ -703,31 +1250,57 @@
  				
  						$v->{'inBuf'} .= substr(${ $http->contentRef }, $bytesused, $availbytes);
  
+-						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
+-							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
 +						# [dj-patch 2] remember what the player has received, survives into the next track
 +						if ( my $ep = _segEpoch($segLine) ) {
 +							$v->{'lastSegEpoch'} = $ep;
@@ -754,8 +1108,13 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +						# [dj-patch 13] in-band track info: note where the track changes
 +						$self->_noteInBand( $segLine, substr( ${ $http->contentRef }, 0, $bytesused ) );
 +
- 						if ($v->{'arrayPlace'} > $v->{'lastArr'}) {
- 							main::DEBUGLOG && $log->is_debug && $log->debug("Last item end streaming $v->{'lastArr'} ");
++						# [dj-patch 16] end of programme by time (a little past the programme end), not by line
++						# number: line numbers shift once the playlist is a sliding window
++						my $segEnd = ( _segEpoch($segLine) / 1000 ) + $segSecs;
++						# [dj-patch 17] or the playlist is final (#EXT-X-ENDLIST) and this was its last segment
++						if ( ( $v->{'progEnd'} && _segEpoch($segLine) && $segEnd > $v->{'progEnd'} + END_OVERHANG )
++							|| ( $v->{'playlistEnded'} && $v->{'arrayPlace'} >= scalar( @{ $v->{'m3u8Arr'} || [] } ) - 1 ) ) {
++							main::DEBUGLOG && $log->is_debug && $log->debug("Programme end reached, end streaming");
  							$v->{'streaming'} = 0;
 +							$song->pluginData( endMark => { reason => 'programme', time => time() } );    # [dj-patch 3]
  						}
@@ -764,7 +1123,12 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  						$v->{'fetching'} = 0;
  					},
  
-@@ -719,8 +1175,12 @@
+ 					# Called when no response was received or an error occurred.
+ 					sub {
+-						$log->warn("error: $_[1]");
++						main::DEBUGLOG && $log->is_debug && $log->debug("error: $_[1]");    # [dj-patch 17] the retry line below says it all
+ 						$v->{'retryCount'}++;
+ 
  						if ($v->{'retryCount'} > RETRY_LIMIT) {
  							$log->error("Failed to connect to $url ($_[1]) retry count exceeded ending stream");
  							$v->{'streaming'} = 0;
@@ -776,9 +1140,10 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +							$log->warn("Failed to connect to $url ($_[1]) retry $v->{'retryCount'} in $delay s");
 +							$v->{'retryAt'} = time() + $delay;
  							$v->{'arrayPlace'} -= 2;
++							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};    # [dj-patch 14] not delivered
  						}
  
-@@ -728,6 +1188,7 @@
+ 						$v->{'fetching'} = 0;
  
  					}
  				)->get($url,'User-Agent' => $uaString);
@@ -786,7 +1151,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  			}
  		}
  	}
-@@ -746,7 +1207,7 @@
+@@ -746,7 +1319,7 @@
  		return $bytes;
  	} elsif ( $v->{'streaming'} ) {
  		if ($v->{'havem3u8'}) {
@@ -795,7 +1160,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  				$v->{'fetching'} = 1;
  				_getRealM3u8(
  					$v->{'m3u8'},
-@@ -755,17 +1216,28 @@
+@@ -755,17 +1328,28 @@
  						$v->{'m3u8'} = $realM3u8;
  						$v->{'onlyMaster'} = 0;
  						main::DEBUGLOG && $log->is_debug && $log->debug("Have real m3u8 $realM3u8");
@@ -827,29 +1192,34 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  					main::DEBUGLOG && $log->is_debug && $log->debug('Getting Fresh M3u8 ' . Time::HiRes::time());
  					$v->{'fetching'} = 1;
  					$self->readM3u8(
-@@ -776,27 +1248,38 @@
+@@ -776,27 +1360,42 @@
  							$v->{'m3u8Arr'} =$in;
  							$v->{'lastm3u8'} = time();
  
-+							# [dj-patch 2] after switching from the temporary to the real programme playlist the
-+							# line numbers no longer match, so find our place again by segment time
-+							if ( $v->{'realign'} ) {
-+								$v->{'realign'} = 0;
-+								my $old = $v->{'arrayPlace'};
-+								$v->{'arrayPlace'} = $v->{'lastSegEpoch'} ? _placeAfterEpoch( $in, $v->{'lastSegEpoch'} ) : 6;
-+								$v->{'setTimings'} = 0;
-+								$log->warn("Realigned in real programme playlist from position $old to $v->{'arrayPlace'}");
++							# [dj-patch 16] Our place in the playlist is always the segment after the last one
++							# requested, found by segment time. Line numbers are not stable: they differ between
++							# the temporary and the real programme playlist, and once a programme is longer than
++							# Global keeps (about 4 hours) the playlist becomes a sliding window.
++							if ( $v->{'reqSegEpoch'} ) {
++								my $place = _placeAfterEpoch( $in, $v->{'reqSegEpoch'} );
++								if ( $place != $v->{'arrayPlace'} ) {
++									main::DEBUGLOG && $log->is_debug && $log->debug("Position by segment time: $v->{'arrayPlace'} -> $place");
++									$v->{'arrayPlace'} = $place;
++								}
 +							}
 +
  							my @lastCheckArr = @{$v->{'m3u8Arr'}};
  							main::DEBUGLOG && $log->is_debug && $log->debug('last item  ' . $lastCheckArr[-1]);
  
 -							if ($lastCheckArr[-1] eq END_OF_M3U8) {
+-								main::DEBUGLOG && $log->is_debug && $log->debug('New last array from ' . $v->{'lastArr'});
+-								$v->{'lastArr'} = (scalar @lastCheckArr) - 2;
+-								main::DEBUGLOG && $log->is_debug && $log->debug('setting last array to ' . $v->{'lastArr'});
+-								if ( $v->{'arrayPlace'} > $v->{'lastArr'} ) {
 +							if (@lastCheckArr && ($lastCheckArr[-1] // '') eq END_OF_M3U8) {    # [dj-patch 4] empty playlist
- 								main::DEBUGLOG && $log->is_debug && $log->debug('New last array from ' . $v->{'lastArr'});
- 								$v->{'lastArr'} = (scalar @lastCheckArr) - 2;
- 								main::DEBUGLOG && $log->is_debug && $log->debug('setting last array to ' . $v->{'lastArr'});
- 								if ( $v->{'arrayPlace'} > $v->{'lastArr'} ) {
++								# [dj-patch 17] the playlist is final: end when no segment is left after our place
++								$v->{'playlistEnded'} = 1;
++								if ( $v->{'arrayPlace'} >= ( scalar @lastCheckArr ) - 1 ) {
  									main::DEBUGLOG && $log->is_debug && $log->debug('Already got last item, ending streaming');
  									$v->{'streaming'} = 0;
 +									$song->pluginData( endMark => { reason => 'programme', time => time() } );    # [dj-patch 3]
@@ -857,38 +1227,179 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  
  							} else {
 -								if ( $v->{'lastArraySize'} == scalar $v->{'m3u8Arr'} ) {
-+								if ( $v->{'lastArraySize'} == scalar @{ $v->{'m3u8Arr'} } ) {    # [dj-patch] count elements, not the reference
- 									main::DEBUGLOG && $log->is_debug && $log->debug('Same array size ' . $v->{'lastArraySize'} );
+-									main::DEBUGLOG && $log->is_debug && $log->debug('Same array size ' . $v->{'lastArraySize'} );
++								# [dj-patch 14] nothing new when the last line is unchanged (the size stays the same
++								# once the playlist is a sliding window)
++								if ( ( $lastCheckArr[-1] // '' ) eq $v->{'lastLastItem'} ) {
++									main::DEBUGLOG && $log->is_debug && $log->debug('No new segment yet');
  									$v->{'m3u8Delay'} = 2;
  								} else {
  									main::DEBUGLOG && $log->is_debug && $log->debug('standard m3u8 wait');
  									$v->{'m3u8Delay'} = 9;
  								}
 -								$v->{'lastArraySize'} = scalar $v->{'m3u8Arr'};
-+								$v->{'lastArraySize'} = scalar @{ $v->{'m3u8Arr'} };    # [dj-patch]
++								$v->{'lastLastItem'}  = $lastCheckArr[-1] // '';         # [dj-patch 14]
++								$v->{'playlistEnded'} = 0;
  							}
  							$v->{'fetching'} = 0;
  
+diff -ruN orig/GlobalPlayerUK/RadioFavourites.pm new/GlobalPlayerUK/RadioFavourites.pm
+--- orig/GlobalPlayerUK/RadioFavourites.pm	2026-11-29 16:30:27.171502773 +0100
++++ new/GlobalPlayerUK/RadioFavourites.pm	2026-12-13 09:48:36.194979064 +0100
+@@ -26,8 +26,11 @@
+ use HTTP::Date;
+ use Data::Dumper;
+ 
++use Slim::Utils::Timers;
+ use Plugins::GlobalPlayerUK::simpleAsyncWS;
+ 
++use constant REPLY_TIMEOUT => 10;    # [dj-patch 18] seconds to wait for the now-playing reply
++
+ my $log = logger('plugin.globalplayeruk');
+ 
+ 
+@@ -46,45 +49,69 @@
+ 		return;
+ 	}
+ 
+-	my $ws = Plugins::GlobalPlayerUK::simpleAsyncWS->new(
++	# [dj-patch 18] asynchronous connect and read, so LMS does not wait for Global.
++	# Exactly one of $cbSuccess / $cbError is called.
++	my $done  = 0;
++	my $state = {};
++	my $ws;
++	my ( $finish, $onTimeout );
++	$onTimeout = sub {
++		$log->warn("No programme data from Global within " . REPLY_TIMEOUT . " s");
++		$finish->($cbError);
++	};
++	$finish = sub {
++		my ( $cb, @args ) = @_;
++		return if $done;
++		$done = 1;
++		Slim::Utils::Timers::killTimers( $state, $onTimeout );
++		$onTimeout = undef;    # break the reference cycle
++		if ( $ws && $ws->isOpen ) {
++			$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $stationKey . '"}]}');
++			$ws->close();
++		}
++		$cb->(@args);
++	};
++
++	Plugins::GlobalPlayerUK::simpleAsyncWS->connectAsync(
+ 		'wss://metadata.musicradio.com/v2/now-playing',
+-		sub {#success
++		sub {#connected
++			$ws = shift;
++			if ($done) { $ws->close(); return; }
+ 			main::DEBUGLOG && $log->is_debug && $log->debug("Connected to WS");
+-		
++			Slim::Utils::Timers::setTimer( $state, time() + REPLY_TIMEOUT, $onTimeout );
++			$ws->send('{"actions":[{"type":"subscribe","service":"' . $stationKey . '"}]}');
++			$ws->listenAsync(
++				sub {#Read
++					my $readin = shift;
++					main::DEBUGLOG && $log->is_debug && $log->debug("read WS : $readin");
++					my $json = eval { decode_json($readin) };
++					if ( ref $json ne 'HASH' ) {
++						$log->warn("Unreadable programme data from Global");
++						return $finish->($cbError);
++					}
++					$finish->( $cbSuccess, {
++						title =>  $json->{current_show}->{name},
++						description => '',
++						image => $json->{current_show}->{watermarked_artwork},
++						startTime => str2time($json->{current_show}->{start}),
++						endTime   => str2time($json->{current_show}->{finish}),
++						url       => $stationUrl,
++						stationName => $stationName
++					} );
++				},
++				sub {
++					$log->warn("Failed to read WebSocket");
++					$finish->($cbError);
++				}
++			);
+ 		},
+ 		sub {#fail
+ 			my $result = shift;
+ 			$log->warn("Failed to connect to WebSocket : $result");
+-			$cbError->();
++			$finish->($cbError);
+ 		},
+ 	);
+-	$ws->send('{"actions":[{"type":"subscribe","service":"' . $stationKey . '"}]}');
+-	$ws->receiveSync(			
+-		0.2,
+-		sub {#Read
+-			my $readin = shift;
+-			main::DEBUGLOG && $log->is_debug && $log->debug("read WS : $readin");
+-			my $json = decode_json($readin);
+-			$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $stationKey . '"}]}');
+-			$ws->close();
+-			my $result = {
+-				title =>  $json->{current_show}->{name},
+-				description => '',
+-				image => $json->{current_show}->{watermarked_artwork},
+-				startTime => str2time($json->{current_show}->{start}),
+-				endTime   => str2time($json->{current_show}->{finish}),
+-				url       => $stationUrl,
+-				stationName => $stationName
+-			};
+-			$cbSuccess->($result);
+-		},		
+-		sub {
+-			$log->warn("Failed to read WebSocket");
+-			$cbError>();
+-		}
+-	);
+-		
+-	
++
+ 	return;
+ }
+ 
 diff -ruN orig/GlobalPlayerUK/install.xml new/GlobalPlayerUK/install.xml
 --- orig/GlobalPlayerUK/install.xml	2026-11-29 16:30:27.171760856 +0100
-+++ new/GlobalPlayerUK/install.xml	2026-12-08 14:15:11.846666557 +0100
++++ new/GlobalPlayerUK/install.xml	2026-12-13 09:47:22.411824076 +0100
 @@ -3,7 +3,7 @@
  <extension>
  	<name>PLUGIN_GLOBALPLAYERUK</name>
  	<module>Plugins::GlobalPlayerUK::Plugin</module>
 -	<version>2.7.6</version>
-+	<version>2.7.6.13</version>
++	<version>2.7.6.18</version>
  	<description>PLUGIN_GLOBALPLAYERUK_DESC</description>
  	<creator>ExpectingToFly</creator>	
  	<homepageURL>https://github.com/expectingtofly/LMS_GlobalPlayer_Plugin</homepageURL>
 diff -ruN orig/GlobalPlayerUK/simpleAsyncWS.pm new/GlobalPlayerUK/simpleAsyncWS.pm
 --- orig/GlobalPlayerUK/simpleAsyncWS.pm	2026-11-29 16:30:27.173547772 +0100
-+++ new/GlobalPlayerUK/simpleAsyncWS.pm	2026-11-29 16:31:24.466875966 +0100
-@@ -58,10 +58,11 @@
++++ new/GlobalPlayerUK/simpleAsyncWS.pm	2026-12-13 09:51:09.665568320 +0100
+@@ -24,6 +24,11 @@
+ 
+ use Slim::Utils::Log;
+ use Slim::Utils::Prefs;
++use Slim::Utils::Timers;
++use Slim::Networking::Select;
++use Slim::Networking::Async;
++use Slim::Networking::Async::Socket;
++use Errno ();
+ 
+ my $log = logger('plugin.globalplayeruk');
+ 
+@@ -58,10 +63,20 @@
  sub close {
  	my ($self) = @_;
  
 -	main::INFOLOG && $log->is_info && $log->info("Close web socket connect with status: " . $self->{tcp_socket}->connected() );
++	# [dj-patch 17] asynchronous connection: stop a pending connect or close the open socket
++	if ( $self->{async} ) {
++		$self->{closed} = 1;
++		$self->{continue_listening} = 0;
++		$self->{client}->disconnect if $self->{client} && $self->{socket_open};
++		$self->_asyncTeardown();
++		return;
++	}
++
 +	# [dj-patch] tolerate a socket that was never opened
 +	main::INFOLOG && $log->is_info && $log->info("Close web socket connect with status: " . ($self->{tcp_socket} ? ($self->{tcp_socket}->connected() // 0) : 'never opened') );
  
@@ -898,7 +1409,7 @@ diff -ruN orig/GlobalPlayerUK/simpleAsyncWS.pm new/GlobalPlayerUK/simpleAsyncWS.
  	$self->{tcp_socket}->close if $self->{socket_open};
  	$self->{socket_open} =0;
  
-@@ -109,15 +110,26 @@
+@@ -109,15 +124,26 @@
  			PeerPort => "$proto($port)",
  			Proto => 'tcp',
  			Blocking => 1,
@@ -927,3 +1438,391 @@ diff -ruN orig/GlobalPlayerUK/simpleAsyncWS.pm new/GlobalPlayerUK/simpleAsyncWS.
  	}
  
  
+@@ -182,9 +208,23 @@
+ 	$self->{client}->connect;
+ 
+ 	# read until handshake is complete.
++	# [dj-patch 18] with a deadline: a server that accepts the connection but never answers
++	# the handshake would otherwise block LMS indefinitely
++	my $deadline = time() + 10;
++	my $sel      = IO::Select->new( $self->{tcp_socket} );
+ 	while (!$self->{client}->{hs}->is_done){
+ 		my $recv_data;
+ 
++		my $left = $deadline - time();
++		my $sslPending = ( $proto eq 'wss' ) && $self->{tcp_socket}->pending;
++		if ( !$sslPending && ( $left <= 0 || !$sel->can_read($left) ) ) {
++			$log->error("No web socket handshake answer from $host within 10 s");
++			$self->{socket_open} = 0;
++			$self->{tcp_socket}->close;
++			$cbConnectFailed->("WS Handshake timed out");
++			return;
++		}
++
+ 		my $bytes_read = sysread $self->{tcp_socket}, $recv_data, 16384;
+ 
+ 		if (!defined $bytes_read) {
+@@ -207,6 +247,12 @@
+ sub _read {
+ 	my ($self, $buf) = @_;
+ 
++	# [dj-patch 18] a message that arrives together with the handshake, before anyone listens,
++	# is kept for listenAsync() instead of calling an unset callback (which died)
++	if ( ref $self->{cb_Read} ne 'CODE' ) {
++		push @{ $self->{early} }, $buf;
++		return;
++	}
+ 	$self->{cb_Read}->($buf);
+ 
+ 	return;
+@@ -233,6 +279,14 @@
+ 
+ 	$self->{continue_listening} = 1;
+ 
++	# [dj-patch 17/18] messages that arrived together with the handshake are delivered now
++	while ( $self->{continue_listening} && @{ $self->{early} || [] } ) {
++		$cbRead->( shift @{ $self->{early} } );
++	}
++
++	# [dj-patch 17] asynchronous connection: LMS calls us when data arrives, no polling
++	return if $self->{async};
++
+ 	$self->_receiveAsync();
+ 
+ 	return;
+@@ -345,15 +399,335 @@
+ }
+ 
+ 
++
++# ---------------------------------------------------------------------------------------------
++# [dj-patch 17] Asynchronous connection. DNS (LMS's async resolver), the TCP connect and the TLS
++# handshake do not block the server, and once connected LMS calls us when data arrives instead of
++# polling every second. connectAsync() returns at once; $cbConnected->($ws) is called when the
++# WebSocket handshake is done, $cbConnectFailed->($reason) when it cannot be set up.
++# If the asynchronous path fails before the handshake, it falls back once to the blocking
++# connect above (as before this change), so it can never do worse than the old code.
++# The blocking new() is also kept for callers that need it (radio favourites lookup).
++
++use constant ASYNC_TIMEOUT => 10;
++
++sub connectAsync {
++	my ( $class, $url, $cbConnected, $cbConnectFailed ) = @_;
++
++	my $self = bless {
++		client             => 0,
++		tcp_socket         => 0,
++		socket_open        => 0,
++		pong_count         => 0,
++		continue_listening => 0,
++		cb_Read            => 0,
++		cb_Read_Failed     => 0,
++		async              => 1,
++		closed             => 0,
++		url                => $url,
++		cb_Connected       => $cbConnected,
++		cb_ConnectFailed   => $cbConnectFailed,
++	}, $class;
++
++	my ( $proto, $host, $port ) = _parseUrl($url);
++	if ( !$host ) {
++		$log->warn("Failed to parse $url");
++		delete $self->{cb_ConnectFailed};
++		$cbConnectFailed->("Failed to parse $url");
++		return $self;
++	}
++	@{$self}{qw(proto host port)} = ( $proto, $host, $port );
++
++	main::DEBUGLOG && $log->is_debug && $log->debug("Connecting asynchronously to $proto://$host:$port");
++
++	Slim::Utils::Timers::setTimer( $self, time() + ASYNC_TIMEOUT * 2, \&_asyncTimeout );
++
++	$self->{async_conn} = Plugins::GlobalPlayerUK::simpleAsyncWS::Async->new;
++	$self->{async_conn}->open( {
++		Host      => $host,
++		PeerPort  => $port,
++		Timeout   => ASYNC_TIMEOUT,
++		onConnect => sub { $self->_asyncTcpConnected() },
++		onError   => sub { my ( undef, $err ) = @_; $self->_asyncFailed( 'connect: ' . ( $err // '?' ) ) },
++	} );
++
++	return $self;
++}
++
++
++sub _parseUrl {
++	my $url = shift;
++	return unless defined $url && $url =~ m{^(?:(ws|wss)://)?([^/:]+)(?::(\d+))?(/.*)?$};
++	my ( $proto, $host, $port ) = ( $1, $2, $3 );
++	$proto ||= ( $port && $port == 443 ) ? 'wss' : 'ws';
++	$port  ||= ( $proto eq 'wss' ) ? 443 : 80;
++	return ( $proto, $host, $port );
++}
++
++
++# TCP is connected: for wss do the TLS handshake (non-blocking), then the WebSocket handshake
++sub _asyncTcpConnected {
++	my $self = shift;
++
++	my $sock = $self->{async_conn} ? $self->{async_conn}->socket : undef;
++	return $self->_asyncTeardown() if $self->{closed} || !$sock;
++	$self->{tcp_socket} = $sock;
++
++	if ( $self->{proto} ne 'wss' ) {
++		return $self->_asyncStartWebSocket();
++	}
++
++	my %ssl = ( SSL_startHandshake => 0, SSL_hostname => $self->{host} );
++	$ssl{SSL_verify_mode} = Net::SSLeay::VERIFY_NONE() if preferences('server')->get('insecureHTTPS');
++	if ( !IO::Socket::SSL->start_SSL( $sock, %ssl ) ) {
++		return $self->_asyncFailed( 'TLS: ' . ( $IO::Socket::SSL::SSL_ERROR // $! ) );
++	}
++	$self->{ssl} = 1;
++	$self->_asyncTlsStep();
++
++	return;
++}
++
++
++sub _asyncTlsStep {
++	my $self = shift;
++	my $sock = $self->{tcp_socket} or return;
++
++	Slim::Networking::Select::removeRead($sock);
++	Slim::Networking::Select::removeWrite($sock);
++	return if $self->{closed};
++
++	if ( $sock->connect_SSL ) {
++		main::DEBUGLOG && $log->is_debug && $log->debug("TLS connected to $self->{host}");
++		return $self->_asyncStartWebSocket();
++	}
++
++	my $err = $IO::Socket::SSL::SSL_ERROR;
++	if ( $err == IO::Socket::SSL::SSL_WANT_READ() ) {
++		Slim::Networking::Select::addRead( $sock, sub { $self->_asyncTlsStep() } );
++	} elsif ( $err == IO::Socket::SSL::SSL_WANT_WRITE() ) {
++		Slim::Networking::Select::addWrite( $sock, sub { $self->_asyncTlsStep() } );
++	} else {
++		$self->_asyncFailed("TLS handshake: $err");
++	}
++
++	return;
++}
++
++
++sub _asyncStartWebSocket {
++	my $self = shift;
++	my $sock = $self->{tcp_socket};
++	my $url  = $self->{url};
++
++	$self->{socket_open} = 1;
++	$self->{wbuf}        = '';
++
++	my $client = Protocol::WebSocket::Client->new( url => $url );
++	$self->{client} = $client;
++
++	$client->on( write => sub {
++		my ( undef, $buf ) = @_;
++		$self->_asyncWrite($buf);
++	} );
++
++	$client->on( connect => sub {
++		Slim::Utils::Timers::killTimers( $self, \&_asyncTimeout );
++		$self->{handshake_done} = 1;
++		delete $self->{cb_ConnectFailed};
++		main::INFOLOG && $log->is_info && $log->info("Successfully Connected to $url...");
++		( delete $self->{cb_Connected} )->($self);
++	} );
++
++	$client->on( error => sub {
++		my ( undef, $buf ) = @_;
++		$log->error("ERROR ON WEBSOCKET: $buf");
++		$self->_asyncFailed("WebSocket error: $buf");
++	} );
++
++	$client->on( read => sub {
++		my ( undef, $buf ) = @_;
++		main::INFOLOG && $log->is_info && $log->info("Message Recieved : $buf");
++		if ( $self->{continue_listening} && $self->{cb_Read} ) {
++			$self->{cb_Read}->($buf);
++		} else {
++			push @{ $self->{early} }, $buf;    # arrived before listenAsync(): keep it for then
++		}
++	} );
++
++	$client->on( ping => sub {
++		my ( $c, $buf ) = @_;
++		main::DEBUGLOG && $log->is_debug && $log->debug('Ping sent, sending pong');
++		$c->pong($buf);
++	} );
++
++	Slim::Networking::Select::addRead( $sock, sub { $self->_asyncReadable() } );
++
++	$client->connect;    # sends the HTTP upgrade request; the answer arrives in _asyncReadable
++
++	return;
++}
++
++
++# non-blocking write with a small queue (WebSocket messages here are tiny)
++sub _asyncWrite {
++	my ( $self, $buf ) = @_;
++	return unless $self->{socket_open} && $self->{tcp_socket};
++
++	$self->{wbuf} .= $buf if defined $buf;
++	return unless length $self->{wbuf};
++
++	my $sock = $self->{tcp_socket};
++	my $n    = $self->{ssl} ? $sock->syswrite( $self->{wbuf} ) : syswrite( $sock, $self->{wbuf} );
++
++	if ( !defined $n ) {
++		if ( !( $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR} ) ) {
++			return $self->_asyncFailed("write error: $!");
++		}
++		$n = 0;
++	}
++	substr( $self->{wbuf}, 0, $n, '' );
++
++	if ( length $self->{wbuf} ) {
++		Slim::Networking::Select::addWrite( $sock, sub { $self->_asyncWrite() } );
++	} else {
++		Slim::Networking::Select::removeWrite($sock);
++	}
++
++	return;
++}
++
++
++sub _asyncReadable {
++	my $self = shift;
++
++	while ( my $sock = $self->{tcp_socket} ) {
++		my $buf = '';
++		my $n   = $self->{ssl} ? $sock->sysread( $buf, 16384 ) : sysread( $sock, $buf, 16384 );
++
++		if ( !defined $n ) {
++			return if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};    # nothing complete yet
++			return $self->_asyncFailed("read error: $!");
++		}
++		if ( $n == 0 ) {
++			return $self->_asyncFailed('connection closed by remote');
++		}
++
++		$self->{client}->read($buf);
++
++		# TLS can hold decrypted data that select() does not see
++		last unless $self->{ssl} && $self->{tcp_socket} && $self->{tcp_socket}->pending;
++	}
++
++	return;
++}
++
++
++sub _asyncTimeout {
++	my $self = shift;
++	return if $self->{handshake_done} || $self->{closed};
++	$self->_asyncFailed('timed out');
++	return;
++}
++
++
++sub _asyncFailed {
++	my ( $self, $reason ) = @_;
++
++	return if $self->{closed} || $self->{failed};
++	my $wasConnected = $self->{handshake_done};
++	my $listening    = $self->{continue_listening};
++	$self->_asyncTeardown();
++
++	if ( !$wasConnected ) {
++		# fall back to the blocking connect, as before this change
++		$log->warn("Asynchronous web socket connect to $self->{url} failed ($reason), trying blocking connect");
++		my $cbOk   = delete $self->{cb_Connected};
++		my $cbFail = delete $self->{cb_ConnectFailed};
++		my $ok     = 0;
++		my $ws     = Plugins::GlobalPlayerUK::simpleAsyncWS->new( $self->{url}, sub { $ok = 1 }, sub { } );
++		$self->{failed} = 1;
++		if ( $ok && $ws->isOpen ) {
++			$cbOk->($ws) if $cbOk;    # the caller continues with the blocking connection object
++		} else {
++			$ws->close if $ws->isOpen;
++			$cbFail->($reason) if $cbFail;
++		}
++		return;
++	}
++
++	$self->{failed} = 1;
++	$log->error("Web socket to $self->{url} lost: $reason");
++	if ( $listening && $self->{cb_Read_Failed} ) {
++		$self->{continue_listening} = 0;
++		$self->{cb_Read_Failed}->();
++	}
++
++	return;
++}
++
++
++sub _asyncTeardown {
++	my $self = shift;
++
++	Slim::Utils::Timers::killTimers( $self, \&_asyncTimeout );
++	if ( my $sock = $self->{tcp_socket} ) {
++		Slim::Networking::Select::removeRead($sock);
++		Slim::Networking::Select::removeWrite($sock);
++		$sock->close;
++	}
++	$self->{socket_open} = 0;
++	$self->{tcp_socket}  = 0;
++	$self->{async_conn}->socket(undef) if $self->{async_conn};
++
++	return;
++}
++
++
+ sub send {
+ 	my ($self, $buf) = @_;
+ 
+ 	main::INFOLOG && $log->is_info && $log->info("Sending on web socket : " . Dumper($buf));
++	return unless $self->{client} && $self->{socket_open};    # [dj-patch 17]
+ 	$self->{client}->write($buf);
+ 
+ 	return;
+ }
+ 
++
++# [dj-patch 17] LMS async connection (async DNS + non-blocking TCP connect) with a plain socket;
++# TLS is added afterwards with IO::Socket::SSL->start_SSL
++package Plugins::GlobalPlayerUK::simpleAsyncWS::Async;
++
++use base qw(Slim::Networking::Async);
++
++sub new_socket {
++	my ( $self, %args ) = @_;
++	return Plugins::GlobalPlayerUK::simpleAsyncWS::Socket->new(
++		PeerAddr => $args{PeerAddr} || $args{Host},
++		PeerPort => $args{PeerPort},
++	);
++}
++
++
++package Plugins::GlobalPlayerUK::simpleAsyncWS::Socket;
++
++use base qw(IO::Socket::INET Slim::Networking::Async::Socket);
++
++sub new {
++	my ( $class, %args ) = @_;
++	# non-blocking connect: returns at once, LMS's select loop tells when it is connected
++	return $class->SUPER::new( %args, Proto => 'tcp', Blocking => 0 );
++}
++
++sub close {
++	my $self = shift;
++	Slim::Networking::Select::removeError($self);
++	Slim::Networking::Select::removeRead($self);
++	Slim::Networking::Select::removeWrite($self);
++	return $self->SUPER::close(@_);
++}
++
+ 1;
+ 
+ __END__
