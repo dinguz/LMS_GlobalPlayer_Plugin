@@ -31,6 +31,7 @@ use HTTP::Date;
 
 use POSIX qw(strftime);
 use MIME::Base64 ();
+use Digest::MD5 qw(md5_hex);    # [dj-patch 21]
 
 use Slim::Utils::Log;
 use Slim::Utils::Errno;
@@ -55,6 +56,11 @@ use constant NEXT_LIVE_MARGIN => 90;       # [dj-patch 15] at a programme change
 use constant END_OVERHANG => 20;           # [dj-patch 16] deliver this many seconds past the programme end (s)
 use constant NEXT_WINDOW => 300;          # [dj-patch 3] our own end-of-track mark is only valid this long (s)
 use constant TRACK_WS_MAX_DELAY => 60;    # [dj-patch 5] max seconds between track meta data web socket retries
+use constant WINDOW_MARGIN => 60;         # [dj-patch 21] a playlist may exceed the requested period by this much (s)
+use constant WINDOW_RETRIES => 3;         # [dj-patch 21] times in a row to ask again for our own period
+use constant REQUEST_TIMEOUT => 12;       # [dj-patch 22] give up on a segment or playlist request after this long (s)
+use constant PLAYLIST_RETRY => 3;         # [dj-patch 22] ask for a playlist again this long after a failed request (s)
+use constant SESSION_RENEW_MIN => 60;     # [dj-patch 19] get a new listening session at most once per this many seconds
 
 
 Slim::Player::ProtocolHandlers->registerHandler('globalplayer', __PACKAGE__);
@@ -439,6 +445,10 @@ sub new {
 		'duration' => 0,		# Duration of current live programme
 		'havem3u8' => 0,		# Indicator to show that we have the M3U8 URL
 		'onlyMaster' => 0,		# Indicator to show that we have the M3U8 URL
+		'masterM3u8' => '',		# [dj-patch 19] master playlist URL, to get a new listening session
+		'userAgent' => _playerUserAgent($client),	# [dj-patch 21] own listening session per player
+		'wrongPeriod' => 0,		# [dj-patch 21] playlists in a row that were for another period
+		'sessionRenewedAt' => 0,	# [dj-patch 19] when we last got a new session
 		'lastm3u8' => 0,		# The time we last retrieved the contents of the M3U8
 		'oldFinishTime' => $props->{oldFinishTime},    #The time the last programme finishied
 		'isContinue' => $props->{isContinue},   #Indicator that we are continueing to the next live programme (track)
@@ -550,8 +560,8 @@ sub _retryMetaWS {
 	$v->{'ws'} = 0;
 
 	$v->{'wsRetries'}++;
-	my $delay = min( WS_RETRY_MAX_DELAY, 2 ** ($v->{'wsRetries'} - 1) );   # 1, 2, 4, 8, 15, 15 ...
-	$log->warn("Programme web socket not available, retry $v->{'wsRetries'} in $delay s");
+	my $delay = _jitter( min( WS_RETRY_MAX_DELAY, 2 ** ($v->{'wsRetries'} - 1) ) );   # 1, 2, 4, 8, 15, 15 ... [dj-patch 19] with jitter
+	$log->warn( sprintf( "Programme web socket not available, retry %d in %.1f s", $v->{'wsRetries'}, $delay ) );
 
 	Slim::Utils::Timers::killTimers($self, \&_startMetaWS);
 	Slim::Utils::Timers::setTimer($self, time() + $delay, \&_startMetaWS);
@@ -561,9 +571,96 @@ sub _retryMetaWS {
 
 
 # [dj-patch] back-off for segment and playlist retries: 1, 2, 4, 8, 8, 8 s
+# [dj-patch 19] with jitter (each delay 80-120 %), so several players do not retry in step
 sub _retryDelay {
 	my $count = shift;
-	return min( RETRY_MAX_DELAY, 2 ** ($count - 1) );
+	return _jitter( min( RETRY_MAX_DELAY, 2 ** ($count - 1) ) );
+}
+
+# [dj-patch 19] spread a delay randomly over 80-120 % of its value
+sub _jitter {
+	my $delay = shift;
+	return $delay * ( 0.8 + rand(0.4) );
+}
+
+# [dj-patch 22] One HTTP request for this stream: exactly one of the callbacks is called, once.
+# During an outage LMS can report one failed connect twice (at once, and again when its connect timer
+# fires), which used up the retries and moved our place back twice. It can also never report anything: a
+# request that was sent just before the connection dropped only failed after 16 minutes. So there is our
+# own time limit, and anything that comes in later, or after the stream was closed, is ignored.
+sub _request {
+	my ( $self, $url, $cbOk, $cbError ) = @_;
+	my $v = $self->vars;
+
+	my $timer = {};
+	my ( $done, $onTimeout );
+	my $once = sub {
+		my ( $cb, @args ) = @_;
+		return if $done;
+		$done = 1;
+		Slim::Utils::Timers::killTimers( $timer, $onTimeout );
+		$onTimeout = undef;    # break the reference cycle
+		$cb->(@args) unless $v->{'closed'};
+	};
+	$onTimeout = sub { $once->( $cbError, undef, 'no answer within ' . REQUEST_TIMEOUT . ' s' ) };
+	Slim::Utils::Timers::setTimer( $timer, time() + REQUEST_TIMEOUT, $onTimeout );
+
+	Slim::Networking::SimpleAsyncHTTP->new(
+		sub { $once->( $cbOk,    @_ ) },
+		sub { $once->( $cbError, @_ ) },
+	)->get( $url, 'User-Agent' => $v->{'userAgent'} || $uaString );    # [dj-patch 21] own session per player
+	return;
+}
+
+# [dj-patch 21] User agent for one player. Global derives the listening session from the IP address, the
+# user agent and the station, and keeps only the last requested period (programme) per session. Two
+# players on the same station therefore got each other's playlist around a programme change. The
+# player is identified by a hash, so its MAC address is not sent to Global.
+sub _playerUserAgent {
+	my $client = shift;
+	my $id = ( $client && eval { $client->id } ) || '';
+	return $id ? $uaString . ' LMS/' . substr( md5_hex( 'globalplayer' . $id ), 0, 8 ) : $uaString;
+}
+
+# [dj-patch 21] Is this playlist for another period than the one asked for in $url? Returns the reason
+# or ''. A programme longer than about 4 hours starts later than asked (sliding window): that is normal.
+sub _wrongPeriod {
+	my ( $url, $arr ) = @_;
+	my ($from) = $url =~ /playlistStartFrom=([^&]+)/;
+	my ($to)   = $url =~ /playlistEndAt=([^&]+)/;
+	$from = str2time( $from // '' ) or return '';
+	$to   = str2time( $to   // '' ) or return '';
+
+	my ( $first, $last ) = ( 0, 0 );
+	for my $l (@$arr) { my $e = _segEpoch($l) or next; $first = $e / 1000; last }
+	for my $l ( reverse @$arr ) { my $e = _segEpoch($l) or next; $last = $e / 1000; last }
+	return '' unless $first;
+
+	return 'starts before the programme' if $first < $from - WINDOW_MARGIN;
+	return 'runs past the programme'     if $last > $to + WINDOW_MARGIN;
+	return 'ends before the programme'   if ( $arr->[-1] // '' ) eq END_OF_M3U8 && $last < $to - WINDOW_MARGIN;
+	return '';
+}
+
+# [dj-patch 19] Global refused the listening session (playlist or segment answered 401/403/404/410).
+# Waiting does not help then: ask for the session again through the master playlist right away. The position is
+# kept, because the next playlist read places us after the last segment requested, by segment time.
+# Returns 1 when a new session is being fetched.
+sub _renewSession {
+	my ( $self, $error ) = @_;
+	my $v = $self->vars;
+
+	return 0 unless ( $error // '' ) =~ /^\s*(401|403|404|410)\b/;
+	return 0 unless $v->{'masterM3u8'};
+	return 0 if time() - $v->{'sessionRenewedAt'} < SESSION_RENEW_MIN;
+
+	$log->warn("Global refused the listening session ($error), getting a new session");
+	$v->{'sessionRenewedAt'} = time();
+	$v->{'m3u8'}       = $v->{'masterM3u8'};
+	$v->{'onlyMaster'} = 1;
+	$v->{'m3u8Arr'}    = undef;
+	$v->{'retryAt'}    = 0;
+	return 1;
 }
 
 
@@ -671,8 +768,8 @@ sub trackMetaData {
 				$v->{'trackWS'} = 0;
 				return if $v->{'closed'};
 				$v->{'trackWSRetries'}++;
-				my $delay = min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) );    # 5, 10, 20, 40, 60 ...
-				$log->warn("Track meta data web socket not available, retry $v->{'trackWSRetries'} in $delay s");
+				my $delay = _jitter( min( TRACK_WS_MAX_DELAY, 5 * 2 ** ($v->{'trackWSRetries'} - 1) ) );    # 5, 10, 20, 40, 60 ... [dj-patch 19] with jitter
+				$log->warn( sprintf( "Track meta data web socket not available, retry %d in %.1f s", $v->{'trackWSRetries'}, $delay ) );
 				Slim::Utils::Timers::killTimers($self, \&trackMetaData);
 				Slim::Utils::Timers::setTimer($self, time() + $delay, \&trackMetaData);
 			}
@@ -1237,7 +1334,8 @@ sub sysread {
 				$v->{'prevReqSegEpoch'} = $v->{'reqSegEpoch'};    # [dj-patch 14]
 				$v->{'reqSegEpoch'} = _segEpoch($segLine) || $v->{'reqSegEpoch'};
 
-				Slim::Networking::SimpleAsyncHTTP->new(
+				$self->_request(    # [dj-patch 22]
+					$url,
 					sub {
 						my $http = shift;
 						main::DEBUGLOG && $log->is_debug && $log->debug("got chunk length: " . length ${ $http->contentRef } . " for $url");
@@ -1283,14 +1381,17 @@ sub sysread {
 						main::DEBUGLOG && $log->is_debug && $log->debug("error: $_[1]");    # [dj-patch 17] the retry line below says it all
 						$v->{'retryCount'}++;
 
-						if ($v->{'retryCount'} > RETRY_LIMIT) {
+						if ( $self->_renewSession( $_[1] ) ) {    # [dj-patch 19] retry this segment in a new session
+							$v->{'arrayPlace'} -= 2;
+							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};
+						} elsif ($v->{'retryCount'} > RETRY_LIMIT) {
 							$log->error("Failed to connect to $url ($_[1]) retry count exceeded ending stream");
 							$v->{'streaming'} = 0;
 							$song->pluginData( endMark => { reason => 'error', time => time() } );    # [dj-patch 3]
 						} else {
 							# [dj-patch] wait before retrying instead of hammering the CDN immediately
 							my $delay = _retryDelay($v->{'retryCount'});
-							$log->warn("Failed to connect to $url ($_[1]) retry $v->{'retryCount'} in $delay s");
+							$log->warn( sprintf( "Failed to connect to %s (%s) retry %d in %.1f s", $url, $_[1], $v->{'retryCount'}, $delay ) );
 							$v->{'retryAt'} = time() + $delay;
 							$v->{'arrayPlace'} -= 2;
 							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};    # [dj-patch 14] not delivered
@@ -1299,7 +1400,7 @@ sub sysread {
 						$v->{'fetching'} = 0;
 
 					}
-				)->get($url,'User-Agent' => $uaString);
+				);
 				}    # [dj-patch 2] end of "segment available" block
 			}
 		}
@@ -1321,10 +1422,11 @@ sub sysread {
 		if ($v->{'havem3u8'}) {
 			if (!$v->{'fetching'} && $v->{'onlyMaster'} && ( time() >= $v->{'retryAt'} ) ) {    # [dj-patch] back-off
 				$v->{'fetching'} = 1;
-				_getRealM3u8(
+				$self->_getRealM3u8(
 					$v->{'m3u8'},
 					sub {
 						my $realM3u8 = shift;
+						$v->{'masterM3u8'} = $v->{'m3u8'};    # [dj-patch 19]
 						$v->{'m3u8'} = $realM3u8;
 						$v->{'onlyMaster'} = 0;
 						main::DEBUGLOG && $log->is_debug && $log->debug("Have real m3u8 $realM3u8");
@@ -1341,7 +1443,7 @@ sub sysread {
 							$song->pluginData( endMark => { reason => 'error', time => time() } );    # [dj-patch 3]
 						} else {
 							my $delay = _retryDelay($v->{'retryCount'});
-							$log->warn("failed to get M3u8 playlist, retry $v->{'retryCount'} in $delay s");
+							$log->warn( sprintf( "failed to get M3u8 playlist, retry %d in %.1f s", $v->{'retryCount'}, $delay ) );
 							$v->{'retryAt'} = time() + $delay;
 						}
 						$v->{'fetching'} = 0;
@@ -1352,11 +1454,32 @@ sub sysread {
 				if ( !$v->{'fetching'} && (!$v->{'m3u8Arr'} || (($v->{'arrayPlace'} >= scalar @m3u8arr) && ( ($v->{'lastm3u8'} + $v->{'m3u8Delay'}) < time() ))) )  {    # [dj-patch 2] >= : also refresh when exactly at the end
 					main::DEBUGLOG && $log->is_debug && $log->debug('Getting Fresh M3u8 ' . Time::HiRes::time());
 					$v->{'fetching'} = 1;
+					my $askedUrl = $v->{'m3u8'};    # [dj-patch 21]
 					$self->readM3u8(
-						$v->{'m3u8'},
+						$askedUrl,
 						sub {
 							my $in=shift;
 							main::DEBUGLOG && $log->is_debug && $log->debug('Have Array #' . scalar @{$in});
+
+							# [dj-patch 21] safety net: when another stream took over our listening session the
+							# playlist is for its programme, not ours. Do not use it (it ended or misplaced our
+							# stream), ask for our own period again through the master playlist.
+							my $wrong = $v->{'masterM3u8'} ? _wrongPeriod( $askedUrl, $in ) : '';
+							if ( $wrong && $v->{'wrongPeriod'} < WINDOW_RETRIES ) {
+								$v->{'wrongPeriod'}++;
+								$log->warn("Playlist from Global is for another period ($wrong), asking again ($v->{'wrongPeriod'})");
+								if ( !$v->{'onlyMaster'} ) {    # else a new master playlist is due already
+									$v->{'m3u8'}       = $v->{'masterM3u8'};
+									$v->{'onlyMaster'} = 1;
+									$v->{'retryAt'}    = time() + _retryDelay( $v->{'wrongPeriod'} - 1 ) if $v->{'wrongPeriod'} > 1;
+								}
+								$v->{'lastm3u8'} = 0;
+								$v->{'fetching'} = 0;
+								return;
+							}
+							$log->warn("Playlist from Global is still for another period ($wrong), using it") if $wrong;
+							$v->{'wrongPeriod'} = 0;
+
 							$v->{'m3u8Arr'} =$in;
 							$v->{'lastm3u8'} = time();
 
@@ -1401,13 +1524,17 @@ sub sysread {
 
 						},
 						sub {
-							my $connected = shift;
+							my ( $connected, $error ) = @_;
 							main::DEBUGLOG && $log->is_debug && $log->debug('No new M3u8 available');
 							$v->{'lastm3u8'} = time();
+							if ( $self->_renewSession($error) ) {    # [dj-patch 19]
+								$v->{'fetching'} = 0;
+								return;
+							}
 							if ($connected) {
 								$v->{'m3u8Delay'} = 1;
 							} else {
-								$v->{'m3u8Delay'} = 9;
+								$v->{'m3u8Delay'} = PLAYLIST_RETRY;    # [dj-patch 22] was 9
 							}
 							$v->{'fetching'} = 0;
 						}
@@ -1479,7 +1606,8 @@ sub readM3u8 {
 	my $v = $self->vars;
 
 
-		Slim::Networking::SimpleAsyncHTTP->new(
+		$self->_request(    # [dj-patch 22]
+		$m3u8,
 		sub {
 			my $http = shift;
 			my $content = ${ $http->contentRef };
@@ -1490,12 +1618,12 @@ sub readM3u8 {
 			$cbY->(\@m3u8arr);
 		},
 		sub {
-
-			$log->error("Could not get audio ");
-			$cbN->(0);
+			my ( undef, $error ) = @_;
+			$log->error("Could not get audio ($m3u8: " . ( $error // '?' ) . ")");    # [dj-patch 19] with the reason
+			$cbN->( 0, $error );
 
 		}
-	)->get($m3u8,  'User-Agent' => $uaString );
+	);
 
 	return;
 }
@@ -1622,12 +1750,14 @@ sub _getItemId {
 
 
 sub _getRealM3u8 {
+	my $self = shift;    # [dj-patch 22]
 	my $parent = shift;
 	my $cbY = shift;
 	my $cbN = shift;
 
 
-	Slim::Networking::SimpleAsyncHTTP->new(
+	$self->_request(    # [dj-patch 22]
+		$parent,
 		sub {
 			my $http = shift;
 			my $content = ${ $http->contentRef };
@@ -1641,11 +1771,12 @@ sub _getRealM3u8 {
 
 		},# Called when no response was received or an error occurred.
 		sub {
-			$log->error("Could not get audio ");
+			my ( undef, $error ) = @_;
+			$log->error("Could not get audio ($parent: " . ( $error // '?' ) . ")");    # [dj-patch 22] with the reason
 			$cbN->();
 
 		}
-	)->get($parent, 'User-Agent' => $uaString);
+	);
 
 
 }

@@ -639,6 +639,18 @@ sub _asyncFailed {
 	my $listening    = $self->{continue_listening};
 	$self->_asyncTeardown();
 
+	# [dj-patch 20] a time-out or network error (DNS, TCP, a dropped connection) would fail the same way
+	# with the blocking connect, and that would block LMS for up to 10 s more: report it at once, the
+	# caller retries with back-off. Only TLS and web socket protocol errors fall back to the blocking connect.
+	if ( !$wasConnected && $reason !~ /^(?:TLS|WebSocket error)/ ) {
+		$log->warn("Asynchronous web socket connect to $self->{url} failed ($reason)");
+		my $cbFail = delete $self->{cb_ConnectFailed};
+		delete $self->{cb_Connected};
+		$self->{failed} = 1;
+		$cbFail->($reason) if $cbFail;
+		return;
+	}
+
 	if ( !$wasConnected ) {
 		# fall back to the blocking connect, as before this change
 		$log->warn("Asynchronous web socket connect to $self->{url} failed ($reason), trying blocking connect");

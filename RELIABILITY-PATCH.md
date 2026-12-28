@@ -1,4 +1,4 @@
-# Global Player (UK) reliability patch 2.7.6.18
+# Global Player (UK) reliability patch 2.7.6.22
 
 Unofficial patch on top of plugin version 2.7.6. It is being offered upstream as
 separate pull requests; until those are merged (or if they are not), this branch
@@ -7,11 +7,14 @@ holds the complete patched plugin.
 What it does:
 
 - retries the programme and track web sockets, segments and the master playlist
-  with back-off instead of ending the stream after a short network or CDN hiccup
+  with back-off instead of ending the stream after a short network or CDN hiccup; every
+  request has its own time limit, so a stream recovers soon after an internet outage
 - finds the position in the programme playlist by segment time, never by line
   number: no 404s on `#EXTINF` lines just after the hour, no skips or repeats when
   switching playlists, and no stalls in programmes longer than about 4 hours (where
   Global's playlist becomes a sliding window)
+- gives every player its own listening session at Global, so two players on the same
+  station no longer disturb each other around a programme change
 - ends a programme by time; continues seamlessly with the next programme
 - starts live after a power cycle, reconnect or failed rebuffer, instead of minutes
   behind live; after a pause it resumes where it was while the programme lasts, and
@@ -34,5 +37,5 @@ cd <path>/InstalledPlugins/Plugins/GlobalPlayerUK
 patch -p2 --dry-run < globalplayer-reliability.patch && patch -p2 < globalplayer-reliability.patch
 ```
 
-Then restart LMS; the plugin settings page should show version 2.7.6.18. A plugin update
+Then restart LMS; the plugin settings page should show version 2.7.6.22. A plugin update
 through LMS overwrites the patch.
