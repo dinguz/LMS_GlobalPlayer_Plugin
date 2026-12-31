@@ -412,6 +412,7 @@ sub new {
 	my $bufferLength = getBufferLength();
 
 	my $resumeEpoch = 0;
+	my $resumeSecs  = 0;    # length of that segment
 	if ($props->{isContinue} && (str2time($props->{'oldFinishTime'}) > time() ) ) {
 		main::DEBUGLOG && $log->is_debug && $log->debug("The last track didn't complete properly for some reason");
 		$props->{isContinue} = 0;
@@ -423,6 +424,7 @@ sub new {
 		my $last = $song->pluginData('lastSegEpoch') || 0;
 		if ( $props->{earlyEnd} && $last && !$startTime && ( (time() * 1000) - $last ) < (RESUME_WINDOW * 1000) ) {    # only after an error
 			$resumeEpoch = $last;
+			$resumeSecs  = $song->pluginData('lastSegSecs') || 0;
 			$log->warn("Previous programme stream ended early, will resume after segment $last");
 		}
 	}
@@ -458,6 +460,7 @@ sub new {
 		'closed' => 0,			# set when LMS closes this stream, stops retries
 		'retryAt' => 0,			# earliest time for the next segment / playlist retry
 		'resumeEpoch' => $resumeEpoch,	# resume after this segment epoch (ms) on first fetch
+		'resumeSecs' => $resumeSecs,	# length (s) of that segment
 		'startMode' => '',		# how the start position was chosen (for the log)
 		'lastSegEpoch' => 0,		# epoch (ms) of the last segment delivered to the player
 		'reqSegEpoch' => 0,		# epoch (ms) of the last segment requested (in flight or delivered)
@@ -1059,7 +1062,7 @@ sub sysread {
 						# segment the player received (no repeat), or the normal live point (no lag after a
 						# long outage; the gap is skipped)
 						if ( $v->{'resumeEpoch'} >= $epoch * 1000 ) {
-							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'} );
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'}, $v->{'resumeSecs'} );
 							$placedByEpoch = 1;
 							$v->{'startMode'} = 'resume after early end';
 						} else {
@@ -1075,7 +1078,7 @@ sub sysread {
 						my $last = $song->pluginData('lastSegEpoch') || 0;
 						my $behind = $last ? time() - $last / 1000 : 0;
 						if ( $last && $behind <= $v->{'bufferLength'} + NEXT_LIVE_MARGIN ) {
-							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last );
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last, $song->pluginData('lastSegSecs') );
 							$placedByEpoch = 1;
 							$v->{'startMode'} = 'continue with next programme after last segment';
 						} elsif ($last) {
@@ -1176,6 +1179,7 @@ sub sysread {
 						if ( my $ep = _segEpoch($segLine) ) {
 							$v->{'lastSegEpoch'} = $ep;
 							$song->pluginData( lastSegEpoch => $ep );
+							$song->pluginData( lastSegSecs => $segSecs );
 							# where in the stream this segment starts and when it was broadcast
 							push @{ $v->{'segLog'} }, [ $v->{'deliveredSecs'}, $ep / 1000 ];
 							shift @{ $v->{'segLog'} } while @{ $v->{'segLog'} } > 200;
