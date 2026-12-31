@@ -413,6 +413,7 @@ sub new {
 	my $bufferLength = getBufferLength();
 
 	my $resumeEpoch = 0;    # [dj-patch 2]
+	my $resumeSecs  = 0;    # [dj-patch 23] length of that segment
 	if ($props->{isContinue} && (str2time($props->{'oldFinishTime'}) > time() ) ) {
 		main::DEBUGLOG && $log->is_debug && $log->debug("The last track didn't complete properly for some reason");
 		$props->{isContinue} = 0;
@@ -424,6 +425,7 @@ sub new {
 		my $last = $song->pluginData('lastSegEpoch') || 0;
 		if ( $props->{earlyEnd} && $last && !$startTime && ( (time() * 1000) - $last ) < (RESUME_WINDOW * 1000) ) {    # [dj-patch 3] only after an error
 			$resumeEpoch = $last;
+			$resumeSecs  = $song->pluginData('lastSegSecs') || 0;    # [dj-patch 23]
 			$log->warn("Previous programme stream ended early, will resume after segment $last");
 		}
 	}
@@ -459,10 +461,13 @@ sub new {
 		'closed' => 0,			# [dj-patch] set when LMS closes this stream, stops retries
 		'retryAt' => 0,			# [dj-patch] earliest time for the next segment / playlist retry
 		'resumeEpoch' => $resumeEpoch,	# [dj-patch 2] resume after this segment epoch (ms) on first fetch
+		'resumeSecs' => $resumeSecs,	# [dj-patch 23] length (s) of that segment
 		'startMode' => '',		# [dj-patch 9] how the start position was chosen (for the log)
 		'lastSegEpoch' => 0,		# [dj-patch 2] epoch (ms) of the last segment delivered to the player
 		'reqSegEpoch' => 0,		# [dj-patch 14] epoch (ms) of the last segment requested (in flight or delivered)
 		'prevReqSegEpoch' => 0,		# [dj-patch 14] value before that request, restored when it fails
+		'reqSegSecs' => 0,		# [dj-patch 23] length (s) of the segment at reqSegEpoch
+		'prevReqSegSecs' => 0,		# [dj-patch 23] value before that request, restored when it fails
 		'playlistEnded' => 0,		# [dj-patch 17] the last playlist read ended with #EXT-X-ENDLIST
 		'lastLastItem' => '',		# [dj-patch 14] last line of the previous playlist read
 		'segLog' => [],			# [dj-patch 11] [stream position (s), broadcast time (s)] per delivered segment
@@ -701,17 +706,29 @@ sub _segEpoch {
 }
 
 
-# [dj-patch 2] index of the first segment newer than $epochMs. If there is none yet, return a
-# position just past the last segment, so sysread waits for the next playlist refresh.
+# [dj-patch 2] index of the segment that follows the one with time $epochMs. If there is none yet,
+# return a position just past the last segment, so sysread waits for the next playlist refresh.
+# [dj-patch 23] The segment itself is looked up first: Global's segment times can step back a few
+# seconds (after a very short segment), and then "the first newer segment" is one already played.
+# If it is not in this playlist, the playlist can come from another server at Global, which gives the
+# same audio a time about 0.6 s later. $segSecs is the length of the segment at $epochMs: a segment
+# that starts less than half of that later is the same audio and is skipped.
 sub _placeAfterEpoch {
-	my ( $arr, $epochMs ) = @_;
+	my ( $arr, $epochMs, $segSecs ) = @_;
 	my $lastSeg = 0;
+	my $found   = 0;
 
-	for ( my $i = 6 ; $i < scalar @$arr ; $i++ ) {
+	for ( my $i = $#$arr ; $i >= 6 ; $i-- ) {
+		if ( _segEpoch( $arr->[$i] ) == $epochMs ) { $found = $i; last }
+	}
+	my $after = $found ? 0 : $epochMs + ( $segSecs || 0 ) * 500;
+
+	for ( my $i = $found ? $found + 1 : 6 ; $i < scalar @$arr ; $i++ ) {
 		my $e = _segEpoch( $arr->[$i] ) or next;
-		return $i if $e > $epochMs;
+		return $i if $e > $after;
 		$lastSeg = $i;
 	}
+	$lastSeg ||= $found;
 	return $lastSeg ? $lastSeg + 2 : 6;
 }
 
@@ -1237,7 +1254,7 @@ sub sysread {
 						# segment the player received (no repeat), or the normal live point (no lag after a
 						# long outage; the gap is skipped)
 						if ( $v->{'resumeEpoch'} >= $epoch * 1000 ) {
-							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'} );
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'}, $v->{'resumeSecs'} );
 							$placedByEpoch = 1;
 							$v->{'startMode'} = 'resume after early end';
 						} else {
@@ -1253,7 +1270,7 @@ sub sysread {
 						my $last = $song->pluginData('lastSegEpoch') || 0;
 						my $behind = $last ? time() - $last / 1000 : 0;
 						if ( $last && $behind <= $v->{'bufferLength'} + NEXT_LIVE_MARGIN ) {
-							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last );
+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last, $song->pluginData('lastSegSecs') );
 							$placedByEpoch = 1;
 							$v->{'startMode'} = 'continue with next programme after last segment';
 						} elsif ($last) {
@@ -1333,6 +1350,8 @@ sub sysread {
 				$v->{'arrayPlace'} += 2;
 				$v->{'prevReqSegEpoch'} = $v->{'reqSegEpoch'};    # [dj-patch 14]
 				$v->{'reqSegEpoch'} = _segEpoch($segLine) || $v->{'reqSegEpoch'};
+				$v->{'prevReqSegSecs'} = $v->{'reqSegSecs'};    # [dj-patch 23]
+				$v->{'reqSegSecs'} = $segSecs;
 
 				$self->_request(    # [dj-patch 22]
 					$url,
@@ -1352,6 +1371,7 @@ sub sysread {
 						if ( my $ep = _segEpoch($segLine) ) {
 							$v->{'lastSegEpoch'} = $ep;
 							$song->pluginData( lastSegEpoch => $ep );
+							$song->pluginData( lastSegSecs => $segSecs );    # [dj-patch 23]
 							# [dj-patch 11] where in the stream this segment starts and when it was broadcast
 							push @{ $v->{'segLog'} }, [ $v->{'deliveredSecs'}, $ep / 1000 ];
 							shift @{ $v->{'segLog'} } while @{ $v->{'segLog'} } > 200;
@@ -1384,6 +1404,7 @@ sub sysread {
 						if ( $self->_renewSession( $_[1] ) ) {    # [dj-patch 19] retry this segment in a new session
 							$v->{'arrayPlace'} -= 2;
 							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};
+							$v->{'reqSegSecs'} = $v->{'prevReqSegSecs'};
 						} elsif ($v->{'retryCount'} > RETRY_LIMIT) {
 							$log->error("Failed to connect to $url ($_[1]) retry count exceeded ending stream");
 							$v->{'streaming'} = 0;
@@ -1395,6 +1416,7 @@ sub sysread {
 							$v->{'retryAt'} = time() + $delay;
 							$v->{'arrayPlace'} -= 2;
 							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};    # [dj-patch 14] not delivered
+							$v->{'reqSegSecs'} = $v->{'prevReqSegSecs'};
 						}
 
 						$v->{'fetching'} = 0;
@@ -1488,7 +1510,7 @@ sub sysread {
 							# the temporary and the real programme playlist, and once a programme is longer than
 							# Global keeps (about 4 hours) the playlist becomes a sliding window.
 							if ( $v->{'reqSegEpoch'} ) {
-								my $place = _placeAfterEpoch( $in, $v->{'reqSegEpoch'} );
+								my $place = _placeAfterEpoch( $in, $v->{'reqSegEpoch'}, $v->{'reqSegSecs'} );
 								if ( $place != $v->{'arrayPlace'} ) {
 									main::DEBUGLOG && $log->is_debug && $log->debug("Position by segment time: $v->{'arrayPlace'} -> $place");
 									$v->{'arrayPlace'} = $place;

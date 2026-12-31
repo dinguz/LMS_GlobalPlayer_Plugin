@@ -1,6 +1,6 @@
 diff -ruN orig/GlobalPlayerUK/GlobalPlayerFeeder.pm new/GlobalPlayerUK/GlobalPlayerFeeder.pm
---- orig/GlobalPlayerUK/GlobalPlayerFeeder.pm	2026-11-29 16:30:27.170189229 +0100
-+++ new/GlobalPlayerUK/GlobalPlayerFeeder.pm	2026-12-13 09:26:39.429021878 +0100
+--- orig/GlobalPlayerUK/GlobalPlayerFeeder.pm	2026-11-13 16:58:26.000000000 +0100
++++ new/GlobalPlayerUK/GlobalPlayerFeeder.pm	2026-12-31 02:40:43.201412484 +0100
 @@ -165,7 +165,11 @@
  	Slim::Networking::SimpleAsyncHTTP->new(
  		sub {
@@ -48,8 +48,8 @@ diff -ruN orig/GlobalPlayerUK/GlobalPlayerFeeder.pm new/GlobalPlayerUK/GlobalPla
  				{
  					name => $JSON->{title},
 diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHandler.pm
---- orig/GlobalPlayerUK/ProtocolHandler.pm	2026-11-29 16:30:27.171407480 +0100
-+++ new/GlobalPlayerUK/ProtocolHandler.pm	2026-12-26 19:22:55.896409629 +0100
+--- orig/GlobalPlayerUK/ProtocolHandler.pm	2026-11-13 16:58:26.000000000 +0100
++++ new/GlobalPlayerUK/ProtocolHandler.pm	2026-12-31 02:40:43.220476992 +0100
 @@ -30,6 +30,8 @@
  use HTTP::Date;
  
@@ -260,7 +260,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  	if ($startTime) {
  		main::DEBUGLOG && $log->is_debug && $log->debug("Proposed Seek $startTime  -  offset $seekdata->{'timeOffset'}   ");
  
-@@ -295,27 +409,23 @@
+@@ -295,27 +409,25 @@
  		}
  	}
  
@@ -281,6 +281,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  	my $bufferLength = getBufferLength();
  
 +	my $resumeEpoch = 0;    # [dj-patch 2]
++	my $resumeSecs  = 0;    # [dj-patch 23] length of that segment
  	if ($props->{isContinue} && (str2time($props->{'oldFinishTime'}) > time() ) ) {
  		main::DEBUGLOG && $log->is_debug && $log->debug("The last track didn't complete properly for some reason");
  		$props->{isContinue} = 0;
@@ -292,12 +293,13 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +		my $last = $song->pluginData('lastSegEpoch') || 0;
 +		if ( $props->{earlyEnd} && $last && !$startTime && ( (time() * 1000) - $last ) < (RESUME_WINDOW * 1000) ) {    # [dj-patch 3] only after an error
 +			$resumeEpoch = $last;
++			$resumeSecs  = $song->pluginData('lastSegSecs') || 0;    # [dj-patch 23]
 +			$log->warn("Previous programme stream ended early, will resume after segment $last");
 +		}
  	}
  
  	${*$self}{contentType} = 'aac';
-@@ -335,18 +445,40 @@
+@@ -335,18 +447,43 @@
  		'duration' => 0,		# Duration of current live programme
  		'havem3u8' => 0,		# Indicator to show that we have the M3U8 URL
  		'onlyMaster' => 0,		# Indicator to show that we have the M3U8 URL
@@ -318,10 +320,13 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +		'closed' => 0,			# [dj-patch] set when LMS closes this stream, stops retries
 +		'retryAt' => 0,			# [dj-patch] earliest time for the next segment / playlist retry
 +		'resumeEpoch' => $resumeEpoch,	# [dj-patch 2] resume after this segment epoch (ms) on first fetch
++		'resumeSecs' => $resumeSecs,	# [dj-patch 23] length (s) of that segment
 +		'startMode' => '',		# [dj-patch 9] how the start position was chosen (for the log)
 +		'lastSegEpoch' => 0,		# [dj-patch 2] epoch (ms) of the last segment delivered to the player
 +		'reqSegEpoch' => 0,		# [dj-patch 14] epoch (ms) of the last segment requested (in flight or delivered)
 +		'prevReqSegEpoch' => 0,		# [dj-patch 14] value before that request, restored when it fails
++		'reqSegSecs' => 0,		# [dj-patch 23] length (s) of the segment at reqSegEpoch
++		'prevReqSegSecs' => 0,		# [dj-patch 23] value before that request, restored when it fails
 +		'playlistEnded' => 0,		# [dj-patch 17] the last playlist read ended with #EXT-X-ENDLIST
 +		'lastLastItem' => '',		# [dj-patch 14] last line of the previous playlist read
 +		'segLog' => [],			# [dj-patch 11] [stream position (s), broadcast time (s)] per delivered segment
@@ -341,7 +346,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  		'seekOffset'=> $startTime,	# The seek offset
  		'bufferLength' => $bufferLength,	# The preferences for how much buffer time from live edge we use
  		'm3u8Delay'	=> 8,		# The seconds between checking for new m3u8 content, this reduces if nothing new.
-@@ -354,74 +486,297 @@
+@@ -354,74 +491,309 @@
  	};
  
  	#Kick off looking for m3u8
@@ -351,22 +356,8 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 -		$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
 +	return $self;
 +}
- 
--		$ws->listenAsync(			
--			sub {
--				my $readin = shift;
--				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
--				if (! $self->inboundMetaData($readin))  {
--					#unsubscribe and resubscribe to trigger again
--					$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
--					$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
--				}
--			},
--			sub {
--				$log->warn("Failed to read WebSocket for Track Meta Data");
--			},
--		);
- 
++
++
 +# [dj-patch] Connect to the programme web socket and subscribe. On failure (connect failed,
 +# or the socket breaks before we have the m3u8) retry with back-off instead of giving up,
 +# which previously left the stream waiting forever for data that never came.
@@ -420,8 +411,22 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +
 +	return;
 +}
-+
-+
+ 
+-		$ws->listenAsync(			
+-			sub {
+-				my $readin = shift;
+-				main::DEBUGLOG && $log->is_debug && $log->debug("message arrived");
+-				if (! $self->inboundMetaData($readin))  {
+-					#unsubscribe and resubscribe to trigger again
+-					$ws->send('{"actions":[{"type":"unsubscribe","service":"' . $heraldid . '"}]}');
+-					$ws->send('{"actions":[{"type":"subscribe","service":"' . $heraldid . '"}]}');
+-				}
+-			},
+-			sub {
+-				$log->warn("Failed to read WebSocket for Track Meta Data");
+-			},
+-		);
+ 
 +sub _retryMetaWS {
 +	my $self = shift;
 +	my $v    = $self->vars;
@@ -577,17 +582,29 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +}
 +
 +
-+# [dj-patch 2] index of the first segment newer than $epochMs. If there is none yet, return a
-+# position just past the last segment, so sysread waits for the next playlist refresh.
++# [dj-patch 2] index of the segment that follows the one with time $epochMs. If there is none yet,
++# return a position just past the last segment, so sysread waits for the next playlist refresh.
++# [dj-patch 23] The segment itself is looked up first: Global's segment times can step back a few
++# seconds (after a very short segment), and then "the first newer segment" is one already played.
++# If it is not in this playlist, the playlist can come from another server at Global, which gives the
++# same audio a time about 0.6 s later. $segSecs is the length of the segment at $epochMs: a segment
++# that starts less than half of that later is the same audio and is skipped.
 +sub _placeAfterEpoch {
-+	my ( $arr, $epochMs ) = @_;
++	my ( $arr, $epochMs, $segSecs ) = @_;
 +	my $lastSeg = 0;
++	my $found   = 0;
 +
-+	for ( my $i = 6 ; $i < scalar @$arr ; $i++ ) {
++	for ( my $i = $#$arr ; $i >= 6 ; $i-- ) {
++		if ( _segEpoch( $arr->[$i] ) == $epochMs ) { $found = $i; last }
++	}
++	my $after = $found ? 0 : $epochMs + ( $segSecs || 0 ) * 500;
++
++	for ( my $i = $found ? $found + 1 : 6 ; $i < scalar @$arr ; $i++ ) {
 +		my $e = _segEpoch( $arr->[$i] ) or next;
-+		return $i if $e > $epochMs;
++		return $i if $e > $after;
 +		$lastSeg = $i;
 +	}
++	$lastSeg ||= $found;
 +	return $lastSeg ? $lastSeg + 2 : 6;
  }
  
@@ -687,7 +704,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  	return;
  }
  
-@@ -434,7 +789,11 @@
+@@ -434,7 +806,11 @@
  	my $client = ${*$self}{'client'};
  
  	if ( length($metaData) > 5 ) {
@@ -700,7 +717,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  		my $props = $song->pluginData('props');
  		
  		if ($v->{'tempm3u8'} == 1 && $json->{current_show}->{start} ne $props->{'start'}) {
-@@ -442,18 +801,15 @@
+@@ -442,18 +818,15 @@
  			$props = generateProps($json);
  			$song->pluginData( props   => $props );
  
@@ -722,7 +739,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  		}
  
  		if ( $json->{'now_playing'}->{'type'} eq 'track') {
-@@ -464,42 +820,41 @@
+@@ -464,42 +837,41 @@
  			main::DEBUGLOG && $log->is_debug && $log->debug("NEW TRACK ...  $track");
  
  
@@ -781,7 +798,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  				);
  			}
  		}
-@@ -511,6 +866,216 @@
+@@ -511,6 +883,216 @@
  }
  
  
@@ -998,7 +1015,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  sub sendHeartBeat {
  	my $self 	= shift;
  	my $v 		= $self->vars;
-@@ -530,7 +1095,11 @@
+@@ -530,7 +1112,11 @@
  	my $client = ${*$self}{'client'};
  
  	if ( length($metaData) > 5 ) {
@@ -1011,7 +1028,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  		my $props = generateProps($json);
  		main::DEBUGLOG && $log->is_debug && $log->debug("we have m3u8 : ". $props->{m3u8});
  
-@@ -538,12 +1107,7 @@
+@@ -538,12 +1124,7 @@
  			|| ($v->{'isContinue'} && length $props->{m3u8} && ( $props->{'finish'} ne $v->{'oldFinishTime'}))) {
  
  
@@ -1025,7 +1042,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  
  			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
  			$v->{'ws'}->close();
-@@ -564,12 +1128,9 @@
+@@ -564,12 +1145,9 @@
  			my $tempm3u8 = _createTemporarym3u8($props->{m3u8}, $v->{'oldFinishTime'} );
  
  
@@ -1041,7 +1058,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  
  			$v->{'ws'}->send('{"actions":[{"type":"unsubscribe","service":"' . $v->{'stationId'} . '"}]}');
  			$v->{'ws'}->close();
-@@ -587,7 +1148,7 @@
+@@ -587,7 +1165,7 @@
  
  		}
  	} else {
@@ -1050,7 +1067,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  	}
  	return;
  }
-@@ -633,7 +1194,8 @@
+@@ -633,7 +1211,8 @@
  			if (   length $v->{'outBuf'} < MIN_OUT
  				&& !$v->{'fetching'}
  				&& $v->{'streaming'}
@@ -1060,7 +1077,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  				main::DEBUGLOG && $log->is_debug && $log->debug("Getting more data");
  				$v->{'fetching'} = 1;
  
-@@ -656,20 +1218,82 @@
+@@ -656,20 +1235,82 @@
  						main::DEBUGLOG && $log->is_debug && $log->debug("Seeking and using the time : $epoch ");
  					}
  
@@ -1084,7 +1101,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +						# segment the player received (no repeat), or the normal live point (no lag after a
 +						# long outage; the gap is skipped)
 +						if ( $v->{'resumeEpoch'} >= $epoch * 1000 ) {
-+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'} );
++							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $v->{'resumeEpoch'}, $v->{'resumeSecs'} );
 +							$placedByEpoch = 1;
 +							$v->{'startMode'} = 'resume after early end';
 +						} else {
@@ -1101,7 +1118,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +						my $last = $song->pluginData('lastSegEpoch') || 0;
 +						my $behind = $last ? time() - $last / 1000 : 0;
 +						if ( $last && $behind <= $v->{'bufferLength'} + NEXT_LIVE_MARGIN ) {
-+							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last );
++							$v->{'arrayPlace'} = _placeAfterEpoch( \@m3u8arr, $last, $song->pluginData('lastSegSecs') );
 +							$placedByEpoch = 1;
 +							$v->{'startMode'} = 'continue with next programme after last segment';
 +						} elsif ($last) {
@@ -1147,7 +1164,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  					if (!$v->{'isSeeking'} ) {
  
  						# start listening to track meta data in 15 seconds to give time to see programme
-@@ -679,18 +1303,39 @@
+@@ -679,18 +1320,41 @@
  				}
  
  				if ((!$v->{'setTimings'}) && $v->{'duration'} ) {
@@ -1184,6 +1201,8 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  				$v->{'arrayPlace'} += 2;
 +				$v->{'prevReqSegEpoch'} = $v->{'reqSegEpoch'};    # [dj-patch 14]
 +				$v->{'reqSegEpoch'} = _segEpoch($segLine) || $v->{'reqSegEpoch'};
++				$v->{'prevReqSegSecs'} = $v->{'reqSegSecs'};    # [dj-patch 23]
++				$v->{'reqSegSecs'} = $segSecs;
  
 -				Slim::Networking::SimpleAsyncHTTP->new(
 +				$self->_request(    # [dj-patch 22]
@@ -1191,7 +1210,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  					sub {
  						my $http = shift;
  						main::DEBUGLOG && $log->is_debug && $log->debug("got chunk length: " . length ${ $http->contentRef } . " for $url");
-@@ -703,31 +1348,60 @@
+@@ -703,31 +1367,63 @@
  				
  						$v->{'inBuf'} .= substr(${ $http->contentRef }, $bytesused, $availbytes);
  
@@ -1201,6 +1220,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +						if ( my $ep = _segEpoch($segLine) ) {
 +							$v->{'lastSegEpoch'} = $ep;
 +							$song->pluginData( lastSegEpoch => $ep );
++							$song->pluginData( lastSegSecs => $segSecs );    # [dj-patch 23]
 +							# [dj-patch 11] where in the stream this segment starts and when it was broadcast
 +							push @{ $v->{'segLog'} }, [ $v->{'deliveredSecs'}, $ep / 1000 ];
 +							shift @{ $v->{'segLog'} } while @{ $v->{'segLog'} } > 200;
@@ -1235,6 +1255,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +						if ( $self->_renewSession( $_[1] ) ) {    # [dj-patch 19] retry this segment in a new session
 +							$v->{'arrayPlace'} -= 2;
 +							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};
++							$v->{'reqSegSecs'} = $v->{'prevReqSegSecs'};
 +						} elsif ($v->{'retryCount'} > RETRY_LIMIT) {
  							$log->error("Failed to connect to $url ($_[1]) retry count exceeded ending stream");
  							$v->{'streaming'} = 0;
@@ -1247,6 +1268,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +							$v->{'retryAt'} = time() + $delay;
  							$v->{'arrayPlace'} -= 2;
 +							$v->{'reqSegEpoch'} = $v->{'prevReqSegEpoch'};    # [dj-patch 14] not delivered
++							$v->{'reqSegSecs'} = $v->{'prevReqSegSecs'};
  						}
  
  						$v->{'fetching'} = 0;
@@ -1258,7 +1280,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  			}
  		}
  	}
-@@ -746,69 +1420,121 @@
+@@ -746,69 +1442,121 @@
  		return $bytes;
  	} elsif ( $v->{'streaming'} ) {
  		if ($v->{'havem3u8'}) {
@@ -1336,7 +1358,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
 +							# the temporary and the real programme playlist, and once a programme is longer than
 +							# Global keeps (about 4 hours) the playlist becomes a sliding window.
 +							if ( $v->{'reqSegEpoch'} ) {
-+								my $place = _placeAfterEpoch( $in, $v->{'reqSegEpoch'} );
++								my $place = _placeAfterEpoch( $in, $v->{'reqSegEpoch'}, $v->{'reqSegSecs'} );
 +								if ( $place != $v->{'arrayPlace'} ) {
 +									main::DEBUGLOG && $log->is_debug && $log->debug("Position by segment time: $v->{'arrayPlace'} -> $place");
 +									$v->{'arrayPlace'} = $place;
@@ -1396,7 +1418,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  							}
  							$v->{'fetching'} = 0;
  						}
-@@ -880,7 +1606,8 @@
+@@ -880,7 +1628,8 @@
  	my $v = $self->vars;
  
  
@@ -1406,7 +1428,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  		sub {
  			my $http = shift;
  			my $content = ${ $http->contentRef };
-@@ -891,12 +1618,12 @@
+@@ -891,12 +1640,12 @@
  			$cbY->(\@m3u8arr);
  		},
  		sub {
@@ -1423,7 +1445,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  
  	return;
  }
-@@ -1023,12 +1750,14 @@
+@@ -1023,12 +1772,14 @@
  
  
  sub _getRealM3u8 {
@@ -1439,7 +1461,7 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  		sub {
  			my $http = shift;
  			my $content = ${ $http->contentRef };
-@@ -1042,11 +1771,12 @@
+@@ -1042,11 +1793,12 @@
  
  		},# Called when no response was received or an error occurred.
  		sub {
@@ -1455,8 +1477,8 @@ diff -ruN orig/GlobalPlayerUK/ProtocolHandler.pm new/GlobalPlayerUK/ProtocolHand
  
  }
 diff -ruN orig/GlobalPlayerUK/RadioFavourites.pm new/GlobalPlayerUK/RadioFavourites.pm
---- orig/GlobalPlayerUK/RadioFavourites.pm	2026-11-29 16:30:27.171502773 +0100
-+++ new/GlobalPlayerUK/RadioFavourites.pm	2026-12-13 09:48:36.194979064 +0100
+--- orig/GlobalPlayerUK/RadioFavourites.pm	2026-11-13 16:58:26.000000000 +0100
++++ new/GlobalPlayerUK/RadioFavourites.pm	2026-12-31 02:40:43.201412484 +0100
 @@ -26,8 +26,11 @@
  use HTTP::Date;
  use Data::Dumper;
@@ -1571,20 +1593,20 @@ diff -ruN orig/GlobalPlayerUK/RadioFavourites.pm new/GlobalPlayerUK/RadioFavouri
  }
  
 diff -ruN orig/GlobalPlayerUK/install.xml new/GlobalPlayerUK/install.xml
---- orig/GlobalPlayerUK/install.xml	2026-11-29 16:30:27.171760856 +0100
-+++ new/GlobalPlayerUK/install.xml	2026-12-26 19:22:55.901434719 +0100
+--- orig/GlobalPlayerUK/install.xml	2026-11-13 16:58:26.000000000 +0100
++++ new/GlobalPlayerUK/install.xml	2026-12-31 02:40:43.226074106 +0100
 @@ -3,7 +3,7 @@
  <extension>
  	<name>PLUGIN_GLOBALPLAYERUK</name>
  	<module>Plugins::GlobalPlayerUK::Plugin</module>
 -	<version>2.7.6</version>
-+	<version>2.7.6.22</version>
++	<version>2.7.6.23</version>
  	<description>PLUGIN_GLOBALPLAYERUK_DESC</description>
  	<creator>ExpectingToFly</creator>	
  	<homepageURL>https://github.com/expectingtofly/LMS_GlobalPlayer_Plugin</homepageURL>
 diff -ruN orig/GlobalPlayerUK/simpleAsyncWS.pm new/GlobalPlayerUK/simpleAsyncWS.pm
---- orig/GlobalPlayerUK/simpleAsyncWS.pm	2026-11-29 16:30:27.173547772 +0100
-+++ new/GlobalPlayerUK/simpleAsyncWS.pm	2026-12-23 20:46:38.921484552 +0100
+--- orig/GlobalPlayerUK/simpleAsyncWS.pm	2026-11-13 16:58:26.000000000 +0100
++++ new/GlobalPlayerUK/simpleAsyncWS.pm	2026-12-31 02:40:43.201412484 +0100
 @@ -24,6 +24,11 @@
  
  use Slim::Utils::Log;

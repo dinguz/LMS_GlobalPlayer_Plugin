@@ -1,4 +1,4 @@
-# Global Player (UK) reliability patch 2.7.6.22
+# Global Player (UK) reliability patch 2.7.6.23
 
 Unofficial patch on top of plugin version 2.7.6. It is being offered upstream as
 separate pull requests; until those are merged (or if they are not), this branch
@@ -13,6 +13,8 @@ What it does:
   number: no 404s on `#EXTINF` lines just after the hour, no skips or repeats when
   switching playlists, and no stalls in programmes longer than about 4 hours (where
   Global's playlist becomes a sliding window)
+- does not play about 10 seconds twice when Global's segment times step back, or when a
+  new playlist comes from another server at Global with slightly different times
 - gives every player its own listening session at Global, so two players on the same
   station no longer disturb each other around a programme change
 - ends a programme by time; continues seamlessly with the next programme
@@ -37,5 +39,5 @@ cd <path>/InstalledPlugins/Plugins/GlobalPlayerUK
 patch -p2 --dry-run < globalplayer-reliability.patch && patch -p2 < globalplayer-reliability.patch
 ```
 
-Then restart LMS; the plugin settings page should show version 2.7.6.22. A plugin update
+Then restart LMS; the plugin settings page should show version 2.7.6.23. A plugin update
 through LMS overwrites the patch.
